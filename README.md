@@ -562,6 +562,14 @@ such as a big paste landing, and show a spike that the next one doesn't, while l
 In an hour-long CI run, memory in use settled at 15–17 MB after about half an hour, with spikes of 25 and
 34 MB that went away again.
 
+When a checkpoint's memory in use jumps well above the run so far (more than 30%, at least 8 MB, over the
+median), or the run fails on memory, the test saves evidence of what's holding it in
+`target/soak/evidence-minute-N/`: the actions since the previous checkpoint, a screenshot (background jobs show
+in the status bar), every window and its tabs with each tab's text length against the original and whether it
+still has undo history (the checkpoint's reload should have cleared it), the app's threads, its largest memory
+mappings, and glibc's `malloc_info` report. A jump that depends on timing may not happen again when the seed is
+replayed, so this records it the first time.
+
 It runs nightly in CI (`.github/workflows/soak.yml`), and on demand from the Actions tab with a chosen length
 and seed. The results table goes to the run summary; the action log, the app's log and, on failure, a
 screenshot are kept as an artifact. To reproduce a run, pass its seed.

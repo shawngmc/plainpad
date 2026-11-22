@@ -21,6 +21,11 @@ checkpoints (caches fill up at first); "the end" is the lowest of the last three
 (one checkpoint can catch a big paste still landing, but leaked memory never
 comes back). See judge().
 
+When a checkpoint's memory in use jumps (or the run fails on memory), it saves
+evidence of what is holding it in target/soak/evidence-*/: see
+collect_evidence(). SOAK_EVIDENCE_EVERY_CHECKPOINT=1 collects it at every
+checkpoint, for testing that.
+
 Needs gdb for the leak check (with passwordless sudo when not root, as on CI
 runners); without it, only the process's memory is checked.
 
@@ -106,6 +111,48 @@ def live_kb(pid, log):
     return None
 
 
+def big_mappings(pid, n=15):
+    """The largest anonymous memory mappings by resident size: [(size_kb, rss_kb, name)]."""
+    out, cur = [], None
+    for line in Path(f"/proc/{pid}/smaps").read_text().splitlines():
+        f = line.split()
+        if f and "-" in f[0] and ":" not in f[0]:
+            a, b = (int(v, 16) for v in f[0].split("-"))
+            name = f[5] if len(f) > 5 else "[anon]"
+            cur = [(b - a) // 1024, 0, name] if name in ("[anon]", "[heap]") or name.startswith("[stack") else None
+            if cur:
+                out.append(cur)
+        elif cur and f[0] == "Rss:":
+            cur[1] = int(f[1])
+    return sorted(out, key=lambda m: -m[1])[:n]
+
+
+def malloc_info(pid, log):
+    """glibc's malloc_info XML (per arena, plus large mapped blocks), via gdb."""
+    gdb = ["gdb", "-p", str(pid), "-batch", "-ex", "call (int) malloc_info(0, stderr)"]
+    if os.geteuid() != 0 and shutil.which("sudo"):
+        gdb = ["sudo", "-n", *gdb]
+    try:
+        subprocess.run(gdb, capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    time.sleep(0.3)
+    text = log.read_text(errors="replace")
+    start = text.rfind("<malloc version")
+    end = text.find("</malloc>", start)
+    return text[start:end + len("</malloc>")] if start >= 0 and end > start else None
+
+
+def jumped(points):
+    """Whether the newest checkpoint's memory in use is well above the run so far."""
+    live = [p["live_kb"] for p in points]
+    if len(live) < 2 or None in live:
+        return False
+    before = sorted(live[:-1])
+    median = before[len(before) // 2]
+    return live[-1] > median + max(median * 0.3, 8192)
+
+
 def cpu_ms(pid):
     f = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
     return (int(f[11]) + int(f[12])) * TICK_MS
@@ -155,6 +202,8 @@ class Soak:
         self.wrap_flips = 0
         self.actions = 0
         self.new_tabs = 0  # untitled tabs opened since the last checkpoint, at most
+        self.recent = []  # actions since the previous checkpoint, for evidence
+        self.prev_recent = []
         self.place_main()
         # Big files load in the background; give them a moment.
         time.sleep(2)
@@ -188,7 +237,9 @@ class Soak:
         return t.removeprefix("*").removesuffix(" - Plainpad"), t.startswith("*")
 
     def note(self, what):
-        self.log.write(f"{time.monotonic():.2f} {what}\n")
+        line = f"{time.monotonic():.2f} {what}"
+        self.log.write(line + "\n")
+        self.recent.append(line)
 
     def text(self, n):
         out = []
@@ -362,6 +413,7 @@ class Soak:
     def checkpoint(self):
         """Brings the app back to its starting state and measures it."""
         self.note("checkpoint")
+        self.prev_recent, self.recent = self.recent, []
         # Let pastes still in flight land first (a big one takes a moment), and
         # make sure no later one brings big text back.
         self.clip("x")
@@ -423,6 +475,65 @@ class Soak:
         live = live_kb(self.p.pid, OUT / "app.log")
         return {"actions": self.actions, "live_kb": live, "heap_kb": st["RssAnon"], "rss_kb": st["VmRSS"],
                 "peak_rss_kb": st["VmHWM"], "idle_cpu_ms": round(idle), "probe_ms": round(probe_ms)}
+
+    # ------------------------------------------------------------ evidence
+
+    def collect_evidence(self, name, point):
+        """Saves what the app looks like right after a checkpoint whose memory
+        jumped, to show what is holding on to it: run once the measurements are
+        taken (it copies text out of the app, which uses memory itself)."""
+        d = OUT / name
+        d.mkdir(parents=True, exist_ok=True)
+        ev = {"checkpoint": point}
+        (d / "actions-before.log").write_text("\n".join(self.prev_recent) + "\n")
+        # Non-invasive first: windows, a screenshot (background jobs show in the
+        # status bar), threads, big memory mappings and glibc's own report.
+        ev["windows"] = []
+        for w in self.windows():
+            geo = dict(line.split("=", 1) for line in
+                       sh("xdotool", "getwindowgeometry", "--shell", w).stdout.splitlines() if "=" in line)
+            ev["windows"].append({"id": w, "title": sh("xdotool", "getwindowname", w).stdout.strip(),
+                                  "x": geo.get("X"), "y": geo.get("Y"), "w": geo.get("WIDTH"),
+                                  "h": geo.get("HEIGHT")})
+        sh("import", "-window", "root", str(d / "screen.png"))
+        names = {}
+        for t in Path(f"/proc/{self.p.pid}/task").iterdir():
+            n = (t / "comm").read_text().strip()
+            names[n] = names.get(n, 0) + 1
+        ev["threads"] = names
+        ev["largest_anonymous_mappings_kb"] = big_mappings(self.p.pid)
+        ev["malloc_info"] = malloc_info(self.p.pid, OUT / "app.log")
+        # Then each tab: its text length (copied out), and whether it still has
+        # undo history, which the checkpoint's reload should have cleared.
+        ev["tabs"] = []
+        self.place_main()
+        x("key", "ctrl+1")
+        first = None
+        for _ in range(40):
+            name, dirty = self.active_name()
+            if first is None:
+                first = name
+            elif name == first:
+                break
+            x("key", "ctrl+a", "ctrl+c")
+            time.sleep(0.5)
+            try:
+                text = subprocess.run(["xclip", "-o", "-selection", "clipboard"], capture_output=True,
+                                      timeout=30).stdout
+                size = len(text)
+            except subprocess.TimeoutExpired:
+                size = None
+            x("key", "ctrl+Home", "ctrl+z")
+            undo = self.active_name()[1] and not dirty  # undo changed the text: history survived
+            if undo:
+                x("key", "ctrl+y")
+            ev["tabs"].append({"name": name, "modified": dirty, "bytes": size, "has_undo_history": undo,
+                               "original_bytes": len(self.originals[name].encode())
+                               if name in self.originals else None})
+            x("key", "ctrl+Tab")
+        self.clip("x")
+        (d / "evidence.json").write_text(json.dumps(ev, indent=2) + "\n")
+        return d
 
     def close(self):
         for p in (self.p, self.sink):
@@ -497,11 +608,18 @@ def main():
         # first time; the baseline is the next one.
         soak.checkpoint()
         end = start + args.minutes * 60
+        evidence = []
+        always = bool(os.environ.get("SOAK_EVIDENCE_EVERY_CHECKPOINT"))  # for testing the collection
         while True:
             p = soak.checkpoint()
             p["minute"] = (time.monotonic() - start) / 60
             points.append(p)
             print(f"  minute {p['minute']:.1f}: {json.dumps(p)}", flush=True)
+            # Memory jumped: record what's holding it, while it's still there (a few times at most).
+            if (always or jumped(points)) and len(evidence) < 3:
+                d = soak.collect_evidence(f"evidence-minute-{p['minute']:.0f}", p)
+                evidence.append(d.name)
+                print(f"  memory jumped: evidence saved in {d}", flush=True)
             left = end - time.monotonic()
             if left <= 30:
                 break
@@ -516,6 +634,10 @@ def main():
             verdicts.append(("FAIL: " if end > limit else "ok: ") + f"{what}: {ref / 1024:.1f} MB early on, "
                             f"{end / 1024:.1f} MB at the end (limit {limit / 1024:.1f} MB)")
             failed |= end > limit
+        if failed and not evidence:
+            evidence.append(soak.collect_evidence("evidence-end", last).name)
+        if evidence:
+            verdicts.append(f"evidence of what held memory: {', '.join(evidence)} (in the soak-results artifact)")
         busy = [p for p in points if p["idle_cpu_ms"] > 30]
         if busy:
             failed = True
