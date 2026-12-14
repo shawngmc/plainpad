@@ -279,6 +279,9 @@ impl App {
                         None => {}
                     }
                 }
+                // A search cancelled by a newer one (Enter pressed again) found nothing
+                // because it stopped early: its result would wrongly say "Cannot find".
+                (Work::Find { .. }, _) if job.progress.cancelled() => {}
                 (Work::Find { version, needle }, Done::Found(r)) if fresh(self, version) => {
                     self.show_found(i, r, &needle)
                 }
