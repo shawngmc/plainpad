@@ -40,6 +40,7 @@ import argparse
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -141,6 +142,38 @@ def malloc_info(pid, log):
     start = text.rfind("<malloc version")
     end = text.find("</malloc>", start)
     return text[start:end + len("</malloc>")] if start >= 0 and end > start else None
+
+
+def summarize_evidence(ev, actions):
+    """A few lines on what an evidence folder found, for the job log."""
+    out = [f"    evidence: {len(ev['windows'])} window(s): " + ", ".join(w["title"] for w in ev["windows"])]
+    for t in ev["tabs"]:
+        flags = [f"{t['bytes']} bytes" if t["bytes"] is not None else "size unknown"]
+        if t["original_bytes"] is not None and t["bytes"] != t["original_bytes"]:
+            flags.append(f"original {t['original_bytes']}")
+        if t["modified"]:
+            flags.append("modified")
+        if t["has_undo_history"]:
+            flags.append("STILL HAS UNDO HISTORY")
+        out.append(f"      tab {t['name']}: " + ", ".join(flags))
+    out.append("      threads: " + ", ".join(f"{n} x{c}" for n, c in sorted(ev["threads"].items())))
+    out.append("      largest memory blocks (MB resident): " + ", ".join(
+        f"{rss / 1024:.1f} {name}" for _, rss, name in ev["largest_anonymous_mappings_kb"][:6]))
+    # The process-wide totals are the last of each in malloc_info's report.
+    info = ev.get("malloc_info") or ""
+    mmaps = re.findall(r'<total type="mmap" count="(\d+)" size="(\d+)"/>', info)
+    system = re.findall(r'<system type="current" size="(\d+)"/>', info)
+    if mmaps and system:
+        count, size = mmaps[-1]
+        out.append(f"      allocator: {count} large blocks ({int(size) / 1048576:.1f} MB), "
+                   f"{int(system[-1]) / 1048576:.1f} MB taken from the OS in all")
+    counts = {}
+    for line in actions:
+        a = line.split(" ", 1)[-1]
+        counts[a] = counts.get(a, 0) + 1
+    out.append("      actions since the previous checkpoint: " + ", ".join(
+        f"{a.removeprefix('a_')} {n}" for a, n in sorted(counts.items(), key=lambda kv: -kv[1])))
+    return "\n".join(out)
 
 
 def jumped(points):
@@ -533,6 +566,8 @@ class Soak:
             x("key", "ctrl+Tab")
         self.clip("x")
         (d / "evidence.json").write_text(json.dumps(ev, indent=2) + "\n")
+        # Artifacts aren't always easy to get at, so the essentials go in the log too.
+        print(summarize_evidence(ev, self.prev_recent), flush=True)
         return d
 
     def close(self):
