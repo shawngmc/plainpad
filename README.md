@@ -339,6 +339,11 @@ Measured on Linux/X11 with a release build:
 None open right now.
 
 Recently fixed:
+- On X11, memory crept up for as long as the app ran: about 8 bytes for every frame drawn, never freed (a
+  few MB per hour of scrolling). softbuffer, which puts frames on screen, drops a reply cookie each frame,
+  and x11rb keeps such cookies' sequence numbers in a heap that's only emptied when its connection is polled
+  for events, which nothing does. The soak test found it; `vendor/softbuffer` carries a one-line fix until
+  an upstream release has one.
 - Scrolling could go blank for a moment, especially in files with long lines, such as a PDF opened as
   text. Lines loaded into the layout window were sometimes never laid out until a later scroll event.
 - When deleting text made a scrollable file short enough to fit the window, the top of the file was

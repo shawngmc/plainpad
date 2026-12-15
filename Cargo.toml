@@ -41,3 +41,9 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# softbuffer 0.4.8 with a one-line fix for a memory leak on X11 (one entry per
+# presented frame, never freed). See vendor/softbuffer/src/backends/x11.rs,
+# begin_wait. Drop this once an upstream release includes a fix.
+[patch.crates-io]
+softbuffer = { path = "vendor/softbuffer" }
