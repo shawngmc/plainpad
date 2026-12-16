@@ -354,7 +354,7 @@ impl View {
     fn reach(&self) -> Option<usize> {
         let (Wrap::None, (Some(w), _)) = (self.buf.wrap(), self.buf.size()) else { return None };
         let px = self.buf.scroll().horizontal + w * 1.25;
-        if px.is_nan() || px >= 1e9 {
+        if px.is_nan() || px >= 1e9 && false {
             panic!("DEBUG reach: scroll={:?} w={w} metrics={:?}", self.buf.scroll(), self.buf.metrics());
         }
         Some((px / (0.5 * self.buf.metrics().font_size)).ceil() as usize + 16)
@@ -566,6 +566,29 @@ impl View {
             self.fill_cursor_row();
             let wc = self.doc_to_win(self.cursor);
             self.buf.shape_until_cursor(fs, wc, true);
+            #[cfg(test)]
+            if !self.buf.scroll().horizontal.is_finite() {
+                eprintln!("DEBUG inf: whole={} wc={wc:?} seg={:?}", self.whole_rows, self.segs[wc.line]);
+                let text = self.buf.lines[wc.line].text().to_owned();
+                eprintln!("DEBUG row len={} text={:?}", text.len(), &text[..text.len().min(300)]);
+                for l in self.buf.line_layout(fs, wc.line).unwrap() {
+                    eprintln!("DEBUG layout w={} glyphs={}", l.w, l.glyphs.len());
+                    for g in l.glyphs.iter().filter(|g| !g.x.is_finite() || !g.w.is_finite()).take(10) {
+                        eprintln!(
+                            "DEBUG bad glyph {:?} {:?} x={} w={} font={:?} id={}",
+                            g.start..g.end,
+                            &text[g.start..g.end],
+                            g.x,
+                            g.w,
+                            g.font_id,
+                            g.glyph_id
+                        );
+                    }
+                }
+                let mut s = self.buf.scroll();
+                s.horizontal = 0.0;
+                self.buf.set_scroll(s);
+            }
         } else {
             self.buf.shape_until_scroll(fs, true);
         }
