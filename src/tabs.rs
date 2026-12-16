@@ -19,6 +19,10 @@ impl App {
         }
         if i != self.win.active {
             self.win.status_msg = None;
+            // Hidden tabs don't need their layout; free it until they're shown.
+            if let Some(t) = self.win.tabs.get_mut(self.win.active) {
+                t.view.release_layout();
+            }
         }
         self.win.active = i;
         self.win.hover_url = None;

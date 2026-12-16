@@ -339,6 +339,13 @@ Measured on Linux/X11 with a release build:
 None open right now.
 
 Recently fixed:
+- Memory could jump by 20–100 MB and stay there after scrolling through a file with very long lines, and
+  stay held while the tab was in the background. cosmic-text's pruning of lines scrolled out of view only marks
+  their glyph data unused and keeps the memory, so every 2 KB display segment that had ever been laid out kept
+  about 150–600 KB until the layout window was rebuilt. Lines off screen are now rebuilt without that data
+  (they're shaped from scratch when they come back into view anyway, so this costs nothing), and a tab going
+  into the background frees its layout. Paging through a 300 KB line and switching tabs went from 103 MB in
+  use to 2.4 MB. This was the cause of the soak test's occasional large jumps.
 - On X11, memory crept up for as long as the app ran: about 8 bytes for every frame drawn, never freed (a
   few MB per hour of scrolling). softbuffer, which puts frames on screen, drops a reply cookie each frame,
   and x11rb keeps such cookies' sequence numbers in a heap that's only emptied when its connection is polled
@@ -392,6 +399,10 @@ Recently fixed:
       (deferred; see C3 below for measurements)
 - [ ] Accessibility support for screen readers (AccessKit)
 - [ ] Detect BOM-less UTF-16 files
+- [ ] With word wrap off, lay out only the visible part of a long line. Each row is a whole 2 KB display
+      segment, shaped in full though only a screenful of it shows, so a screen of long lines holds about
+      20 MB of glyph data while it's in view (it's freed when you scroll away or switch tabs). Shorter
+      segments when wrap is off, or shaping just the visible columns, would cut that to a few MB.
 - [ ] Shape and run the bidi algorithm across a whole long line, not per 2 KB display segment: today a
       ligature or Arabic joining across a segment boundary, or right-to-left runs crossing one, may draw wrongly
 - [ ] Decide what the status bar's column means: it counts code points, so a decomposed accented letter counts
@@ -577,8 +588,9 @@ replayed, so this records it the first time.
 
 A manual run can tick **heaptrack**: the app is then built with symbols and run under
 [heaptrack](https://github.com/KDE/heaptrack), and the log ends with the allocation sites still holding the most
-memory when the app stopped, as call chains (`crate/src/file.rs:line`). The full report and recording are in the
-artifact. Locally: `SOAK_HEAPTRACK=1 APP=<binary built with symbols> tests/soak/soak.py`.
+memory when the app stopped, as call chains (`crate/src/file.rs:line`, through to the first Plainpad frame).
+The full report and recording are in the artifact. The app is killed to stop it, which can leave the last of
+the recording unwritten, so treat the sizes as a lower bound: the memory-in-use column is the real figure. Locally: `SOAK_HEAPTRACK=1 APP=<binary built with symbols> tests/soak/soak.py`.
 
 It runs nightly in CI (`.github/workflows/soak.yml`), and on demand from the Actions tab with a chosen length
 and seed. The results table goes to the run summary; the action log, the app's log and, on failure, a

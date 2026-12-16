@@ -86,9 +86,15 @@ pub struct View {
     geom: Option<(f32, f32, f32, f32, bool)>,
     /// Refuse edits (while the document is loaded, saved or replaced in the background).
     pub read_only: bool,
+    /// Top line (in `buf.lines`) when off-screen layout memory was last freed;
+    /// `None` when the lines have changed since and need a full pass.
+    released_at: Option<usize>,
     /// Windows built so far (for tests).
     #[cfg(test)]
     loads: usize,
+    /// Lines whose layout memory has been freed (for tests).
+    #[cfg(test)]
+    released: usize,
 }
 
 impl View {
@@ -108,8 +114,11 @@ impl View {
             vis_rows: 40,
             geom: None,
             read_only: false,
+            released_at: None,
             #[cfg(test)]
             loads: 0,
+            #[cfg(test)]
+            released: 0,
         };
         v.load_window((0, 0), 0.0, false);
         v
@@ -147,6 +156,7 @@ impl View {
         for line in &mut self.buf.lines {
             line.set_attrs_list(self.attrs.clone());
         }
+        self.released_at = None;
         self.buf.set_redraw(true);
     }
 
@@ -169,6 +179,7 @@ impl View {
         }
         self.vis_rows = ((h / line_h).ceil() as usize).max(1);
         self.reveal |= first;
+        self.released_at = None;
     }
 
     pub fn line_h(&self) -> f32 {
@@ -342,6 +353,7 @@ impl View {
         self.buf.lines = lines;
         self.segs = segs;
         self.win = start;
+        self.released_at = None;
         let h = self.buf.scroll().horizontal;
         let k = self.seg_of(top.0, top.1);
         self.buf.set_scroll(Scroll::new(k, vert, h));
@@ -401,6 +413,61 @@ impl View {
             self.buf.shape_until_scroll(fs, true);
         }
         self.clamp_top(fs);
+        self.release_offscreen();
+    }
+
+    /// Frees the shaping and layout memory of every line, for a tab going into
+    /// the background: with word wrap off, a screen of long lines holds a full
+    /// segment's glyphs per row, around 20 MB. The visible lines are laid out
+    /// again when the tab is next drawn.
+    pub fn release_layout(&mut self) {
+        let lines = std::mem::take(&mut self.buf.lines);
+        self.buf.lines = lines
+            .into_iter()
+            .map(|line| BufferLine::new(line.into_text(), LineEnding::Lf, self.attrs.clone(), Shaping::Advanced))
+            .collect();
+        self.released_at = None;
+        self.touch();
+    }
+
+    /// Frees the shaping and layout memory of lines that aren't on screen.
+    /// cosmic-text's pruning only marks those caches unused and keeps their
+    /// memory for reuse, and cursor motions such as Page Down lay out lines
+    /// beyond the view, so every segment that had ever been laid out kept its
+    /// glyphs (about 150 KB for a full segment) until the window was rebuilt:
+    /// around 100 MB after paging through a 300 KB line. Pruned lines are shaped
+    /// from scratch when they come back into view anyway, so dropping the memory
+    /// costs nothing in shaping. Runs after the view has moved a few lines,
+    /// the window's lines changed, or a line off screen was laid out.
+    fn release_offscreen(&mut self) {
+        let top = self.buf.scroll().line;
+        let (mut first, mut last) = (usize::MAX, 0);
+        for run in self.buf.layout_runs() {
+            (first, last) = (first.min(run.line_i), last.max(run.line_i));
+        }
+        let visible = first..last.saturating_add(1);
+        let stray =
+            |v: &Self| v.buf.lines.iter().enumerate().any(|(i, l)| !visible.contains(&i) && l.layout_opt().is_some());
+        if self.released_at.is_some_and(|at| at.abs_diff(top) < 8) && !stray(self) {
+            return;
+        }
+        self.released_at = Some(top);
+        let lines = std::mem::take(&mut self.buf.lines);
+        self.buf.lines = lines
+            .into_iter()
+            .enumerate()
+            .map(|(i, line)| {
+                if visible.contains(&i) && line.layout_opt().is_some() {
+                    line
+                } else {
+                    #[cfg(test)]
+                    {
+                        self.released += 1;
+                    }
+                    BufferLine::new(line.into_text(), LineEnding::Lf, self.attrs.clone(), Shaping::Advanced)
+                }
+            })
+            .collect();
     }
 
     /// cosmic-text pulls the view back when there's empty space below the last
@@ -537,6 +604,7 @@ impl View {
         let added = segs.len();
         self.buf.lines.splice(k0..k1, lines);
         self.segs.splice(k0..k1, segs);
+        self.released_at = None;
         for s in self.segs[k0 + added..].iter_mut().take_while(|s| s.0 == line) {
             s.1 = (s.1 as isize + delta) as usize;
         }
@@ -560,6 +628,7 @@ impl View {
                 self.make_lines(i, &mut lines, &mut segs);
             }
             self.buf.lines.splice(a..b, lines);
+            self.released_at = None;
             let shift = r.new_last as isize - r.old_last as isize;
             let added = segs.len();
             self.segs.splice(a..b, segs);
@@ -1225,6 +1294,56 @@ mod tests {
         let shaped = v.buf.lines.iter().filter(|l| l.shape_opt().is_some()).count();
         assert!(shaped < 50, "{shaped} segments shaped");
         assert!(elapsed < std::time::Duration::from_secs(2), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn scrolling_a_long_line_frees_layout_behind_it() {
+        // A 300 KB line is ~150 segments, all in one window. Paging through it
+        // and back must free the layout of segments that left the view, and
+        // every page must still lay out and match the document.
+        let text = "lorem ipsum dolor, ".repeat(16_000);
+        for wrap in [false, true] {
+            let (mut fs, mut v) = view(&text);
+            v.set_geometry(14.0, 18.0, 800.0, 600.0, wrap);
+            v.prepare(&mut fs);
+            let segs = v.window_len();
+            assert!(segs > 100, "{segs} segments");
+            let page = v.vis_rows as f32 * v.line_h();
+            for dir in [1.0, -1.0] {
+                for k in 0..400 {
+                    if k % 2 == 0 {
+                        v.scroll_px(dir * page);
+                    } else {
+                        v.motion(&mut fs, if dir > 0.0 { Motion::PageDown } else { Motion::PageUp }, false);
+                    }
+                    v.prepare(&mut fs);
+                    assert!(v.buf.layout_runs().next().is_some(), "nothing visible (wrap {wrap})");
+                }
+                assert_mirrors(&v);
+            }
+            assert_eq!(v.buf.scroll().line, 0, "back at the top");
+            assert!(v.released >= segs, "only {} of {segs} segments freed (wrap {wrap})", v.released);
+            // Off-screen lines hold no layout; the visible ones do.
+            let laid_out = v.buf.lines.iter().filter(|l| l.layout_opt().is_some()).count();
+            assert!(laid_out > 0 && laid_out < 3 * v.vis_rows, "{laid_out} lines laid out");
+        }
+    }
+
+    #[test]
+    fn background_tab_drops_layout_and_redraws() {
+        let text = "lorem ipsum dolor, ".repeat(16_000);
+        let (mut fs, mut v) = view(&text);
+        v.set_geometry(14.0, 18.0, 800.0, 600.0, false);
+        v.scroll_px(10.0 * v.line_h());
+        v.prepare(&mut fs);
+        let runs = |v: &View| v.buf.layout_runs().map(|r| (r.line_i, r.text.len())).collect::<Vec<_>>();
+        let before = runs(&v);
+        assert!(!before.is_empty());
+        v.release_layout();
+        assert!(v.buf.lines.iter().all(|l| l.layout_opt().is_none() && l.shape_opt().is_none()));
+        assert_mirrors(&v);
+        v.prepare(&mut fs);
+        assert_eq!(runs(&v), before, "the same rows come back");
     }
 
     #[test]

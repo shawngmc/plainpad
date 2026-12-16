@@ -250,9 +250,16 @@ def heaptrack_summary(out_dir, top=15):
             if loc.startswith("src/") and not (ROOT / loc.rsplit(":", 1)[0]).exists():
                 loc = "(dep) " + loc
             loc = loc.replace("/home/runner/work/plainpad/plainpad/", "").replace(str(ROOT) + "/", "")
-            if not cur[2] or cur[2][-1] != loc:
-                cur[2].append(loc)
-            if len(cur[2]) == 4:
+            ours = loc.startswith("src/")
+            if len(cur[2]) < 4:
+                if not cur[2] or cur[2][-1] != loc:
+                    cur[2].append(loc)
+                if ours:  # reached Plainpad's own code: that's the useful end of the chain
+                    flush(cur)
+                    cur = None
+            elif ours:
+                # Dependency frames filled the chain: skip to the first Plainpad frame.
+                cur[2] += ["...", loc]
                 flush(cur)
                 cur = None
     flush(cur)
