@@ -344,6 +344,11 @@ Measured on Linux/X11 with a release build:
 None open right now.
 
 Recently fixed:
+- Selecting part of a very long line and pressing Ctrl+F (or pasting a long line into the Find box) could
+  take 220+ MB and make each keystroke in the box take seconds. The box laid out its whole text twice per
+  keystroke and cached each version. Text boxes now hold at most 2,048 characters (like Notepad++'s Find
+  box), and their text isn't cached, since it changes with every keystroke: the same steps now use 3.3 MB.
+  This is what the soak test caught as 140 MB still allocated, and as the app not responding.
 - Undo history could hold 64 MB per tab, with no limit across tabs, and kept a copy of everything typed or
   pasted. It now keeps only the text that's no longer in the document, within 16 MB per tab and 32 MB for all
   tabs (see "Compact, bounded undo"). Text removed by an edit was also copied into a string grown by doubling,

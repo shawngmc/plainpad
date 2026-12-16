@@ -551,6 +551,17 @@ pub enum NavKey {
     Enter,
 }
 
+/// The most a text field holds, in characters (Notepad++'s Find box has the same
+/// limit): plenty for a search, and short enough to lay out on every keystroke.
+/// Without it, pasting a few MB into the Find box laid out the whole line twice
+/// per keystroke (seconds each) and its cached layout held tens of MB.
+pub const FIELD_MAX_CHARS: usize = 2048;
+
+/// `s` cut to at most `n` characters.
+fn first_chars(s: &str, n: usize) -> &str {
+    s.char_indices().nth(n).map_or(s, |(i, _)| &s[..i])
+}
+
 /// Minimal single-line text field.
 #[derive(Default, Clone)]
 pub struct TextField {
@@ -573,7 +584,7 @@ pub enum FieldKey<'a> {
 
 impl TextField {
     pub fn set(&mut self, t: &str) {
-        self.text = t.to_owned();
+        self.text = first_chars(t, FIELD_MAX_CHARS).to_owned();
         self.cursor = self.text.len();
         self.all = true;
     }
@@ -591,7 +602,8 @@ impl TextField {
         }
         match k {
             FieldKey::Insert(s) => {
-                let s: String = s.chars().filter(|c| !c.is_control()).collect();
+                let room = FIELD_MAX_CHARS.saturating_sub(self.text.chars().count());
+                let s: String = s.chars().filter(|c| !c.is_control()).take(room).collect();
                 self.text.insert_str(self.cursor, &s);
                 self.cursor += s.len();
             }
@@ -626,10 +638,11 @@ impl TextField {
         let caret_x = g.text_w_once(&self.text[..self.cursor]); // a new prefix at every caret position
         let shift = (caret_x - inner.w + 2.0 * s).max(0.0);
         if self.all && focused && !self.text.is_empty() {
-            let w = g.text_w(&self.text);
+            let w = g.text_w_once(&self.text);
             cv.fill(Rect::new(inner.x - shift, r.y + 3.0 * s, w, r.h - 6.0 * s), th.sel);
         }
-        g.text_in(cv, &self.text, Rect::new(inner.x - shift, r.y, inner.w + shift, r.h), th.fg);
+        // Not cached: it changes with every keystroke.
+        g.text_in_once(cv, &self.text, Rect::new(inner.x - shift, r.y, inner.w + shift, r.h), th.fg);
         if focused {
             cv.fill(Rect::new(inner.x - shift + caret_x, r.y + 4.0 * s, s.max(1.0), r.h - 8.0 * s), th.fg);
         }
@@ -1285,6 +1298,37 @@ impl TabBar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fields_hold_a_bounded_amount_and_dont_fill_the_label_cache() {
+        let mut f = TextField::default();
+        // A 3 MB multi-line paste (line breaks are dropped) keeps the first 2,048 characters.
+        let paste = "é search me\n".repeat(250_000);
+        f.key(FieldKey::Insert(&paste));
+        assert_eq!(f.text.chars().count(), FIELD_MAX_CHARS);
+        assert!(f.text.starts_with("é search meé search me"));
+        f.key(FieldKey::Insert("more"));
+        assert_eq!(f.text.chars().count(), FIELD_MAX_CHARS, "full: typing adds nothing");
+        f.key(FieldKey::Backspace);
+        f.key(FieldKey::Insert("xyz"));
+        assert!(f.text.ends_with('x') && f.text.chars().count() == FIELD_MAX_CHARS);
+        // Filling it from a huge selection (Ctrl+F) is cut too.
+        f.set(&"ü".repeat(1_000_000));
+        assert_eq!(f.text.chars().count(), FIELD_MAX_CHARS);
+        assert_eq!(f.cursor, f.text.len());
+        // Drawing it, at every caret position typed, doesn't cache its layout.
+        let mut g = Gfx::new();
+        let mut px = vec![0u32; 400 * 40];
+        let mut cv = Canvas::new(&mut px, 400, 40);
+        let mut f = TextField::default();
+        for c in "typed into the find box".chars() {
+            f.key(FieldKey::Insert(&c.to_string()));
+            f.draw(&mut g, &mut cv, &Theme::LIGHT, Rect::new(0.0, 0.0, 400.0, 30.0), true, 1.0);
+        }
+        f.key(FieldKey::SelectAll);
+        f.draw(&mut g, &mut cv, &Theme::LIGHT, Rect::new(0.0, 0.0, 400.0, 30.0), true, 1.0);
+        assert_eq!(g.cached_labels(), 0);
+    }
 
     #[test]
     fn wrap_breaks_long_words() {
