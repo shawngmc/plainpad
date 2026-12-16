@@ -112,6 +112,35 @@ def live_kb(pid, log):
     return None
 
 
+def backtraces(pid, path):
+    """Every thread's stack, via gdb, saved to `path`; returns a short version
+    for the log (each thread's frames, function names only, up to the first
+    of Plainpad's own), or None if gdb can't attach."""
+    gdb = ["gdb", "-p", str(pid), "-batch", "-ex", "set pagination off", "-ex", "thread apply all bt"]
+    if os.geteuid() != 0 and shutil.which("sudo"):
+        gdb = ["sudo", "-n", *gdb]
+    try:
+        text = subprocess.run(gdb, capture_output=True, text=True, timeout=120).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    path.write_text(text)
+    out, frames, ours = [], 0, False
+    for line in text.splitlines():
+        if line.startswith("Thread "):
+            m = re.search(r'"([^"]*)"\)?:?$', line)
+            out.append(f"  thread {m.group(1) if m else line.split()[1]}:")
+            frames, ours = 0, False
+        elif line.startswith("#") and not ours and frames < 16:
+            m = re.match(r"#\d+\s+(?:0x\w+ in )?(.+?) \(.*?\)(?: at (\S+))?", line)
+            if m:
+                func = re.sub(r"<.*>", "<..>", m.group(1))[:90]
+                at = "/".join(m.group(2).split("/")[-2:]) if m.group(2) else ""
+                out.append(f"    {func}{' at ' + at if at else ''}")
+                frames += 1
+                ours = func.startswith("plainpad::")
+    return "\n".join(out)
+
+
 def big_mappings(pid, n=15):
     """The largest anonymous memory mappings by resident size: [(size_kb, rss_kb, name)]."""
     out, cur = [], None
@@ -792,6 +821,12 @@ def main():
         failed = True
         verdicts.append(f"FAIL: {e}")
         sh("import", "-window", "root", str(OUT / "failure.png"))
+        # What the app was doing: the last actions, and where each thread is.
+        if soak and soak.pid and Path(f"/proc/{soak.pid}").exists():
+            print("  last actions:\n" + "\n".join("    " + a for a in soak.recent[-15:]), flush=True)
+            bt = backtraces(soak.pid, OUT / "failure-backtraces.txt")
+            print("  threads (full stacks in failure-backtraces.txt):\n" + (bt or "    gdb couldn't attach"),
+                  flush=True)
     finally:
         if soak:
             soak.close()
