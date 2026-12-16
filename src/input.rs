@@ -399,7 +399,7 @@ impl App {
                 }
                 self.win.tabs[self.win.active].view.prepare(&mut self.gfx.fs);
                 let (x, y) = self.text_point(p);
-                self.win.tabs[self.win.active].view.drag(x, y.clamp(0.0, t.h - 1.0));
+                self.win.tabs[self.win.active].view.drag(&mut self.gfx.fs, x, y.clamp(0.0, t.h - 1.0));
                 self.win.needs_redraw = true;
             }
             Drag::Thumb(grab) => {
@@ -504,8 +504,8 @@ impl App {
                 let (x, y) = self.text_point(p);
                 let view = &mut self.win.tabs[self.win.active].view;
                 // Right-clicking outside the selection moves the cursor there, as in most editors.
-                if !view.point_in_selection(x, y) {
-                    view.click(x, y, 1, false);
+                if !view.point_in_selection(&mut self.gfx.fs, x, y) {
+                    view.click(&mut self.gfx.fs, x, y, 1, false);
                 }
                 let link = self.url_at(p).map(|(_, _, u)| u);
                 self.open_text_menu(p, link);
@@ -581,7 +581,7 @@ impl App {
                 return;
             }
             let (x, y) = self.text_point(p);
-            self.win.tabs[self.win.active].view.click(x, y, n, self.mods.shift_key());
+            self.win.tabs[self.win.active].view.click(&mut self.gfx.fs, x, y, n, self.mods.shift_key());
             self.win.drag = Drag::Text;
         }
     }

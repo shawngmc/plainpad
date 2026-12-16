@@ -9,6 +9,13 @@
 //! a whole, so without this a multi-megabyte line took seconds to show and every
 //! keystroke re-shaped all of it. `segs` maps each layout line back to its
 //! document line and starting byte.
+//!
+//! With word wrap off, each segment is one row, but only a screenful or so of
+//! it is visible across. A row then holds only the start of its segment, up to
+//! a little past the right edge of the view (see [`View::row`]); it's filled
+//! out when the view scrolls right, or the cursor goes there. Rows are always
+//! cut from the start, so the text they keep lays out exactly as the whole
+//! segment would: positions, tab stops, clicks and cursor motions don't change.
 
 use crate::document::{Document, EditResult, order};
 use crate::gfx::{Canvas, Rect, Theme};
@@ -66,6 +73,29 @@ fn split_line(text: &str) -> Vec<usize> {
     starts
 }
 
+/// Whether `text` might hold right-to-left text. A row of right-to-left text
+/// lays out differently when cut short, so such rows are always kept whole.
+fn may_be_rtl(text: &str) -> bool {
+    !text.is_ascii()
+        && text.chars().any(|c| {
+            matches!(c as u32,
+                0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF
+                | 0x200F | 0x202B | 0x202E | 0x2067)
+        })
+}
+
+/// Where to cut `text` to keep about `chars` characters, at a grapheme boundary.
+fn cut_at(text: &str, chars: usize) -> usize {
+    text.char_indices().nth(chars).map_or(text.len(), |(i, _)| boundary_from(text, i))
+}
+
+/// The first grapheme boundary at or after byte `i` (a character boundary).
+fn boundary_from(text: &str, i: usize) -> usize {
+    let end = (i + LOOKAHEAD).min(text.len());
+    let end = (end..=text.len()).find(|&e| text.is_char_boundary(e)).unwrap_or(text.len());
+    text[..end].grapheme_indices(true).map(|(g, _)| g).find(|&g| g >= i).unwrap_or(end)
+}
+
 pub fn font_attrs(family: &str) -> Attrs<'_> {
     if family.is_empty() { Attrs::new().family(Family::Monospace) } else { Attrs::new().family(Family::Name(family)) }
 }
@@ -95,6 +125,9 @@ pub struct View {
     /// Lines whose layout memory has been freed (for tests).
     #[cfg(test)]
     released: usize,
+    /// Keep rows whole even with wrap off (for tests comparing against it).
+    #[cfg(test)]
+    whole_rows: bool,
 }
 
 impl View {
@@ -119,6 +152,8 @@ impl View {
             loads: 0,
             #[cfg(test)]
             released: 0,
+            #[cfg(test)]
+            whole_rows: false,
         };
         v.load_window((0, 0), 0.0, false);
         v
@@ -169,9 +204,14 @@ impl View {
             return;
         }
         let first = self.geom.is_none();
+        let rebuild = self.geom.map_or(!wrap, |o| o.4 != wrap);
         self.geom = Some(g);
         self.buf.set_metrics_and_size(Metrics::new(font_px, line_h), Some(w), Some(h));
         self.buf.set_wrap(if wrap { Wrap::WordOrGlyph } else { Wrap::None });
+        // Rows are cut short only with wrap off (see `row`): build them again.
+        if rebuild {
+            self.reload();
+        }
         if wrap {
             let mut s = self.buf.scroll();
             s.horizontal = 0.0;
@@ -254,7 +294,7 @@ impl View {
     ) {
         if from == 0 && to <= SEG {
             let text = self.doc.line(i);
-            out.push(BufferLine::new(&text[..to], LineEnding::Lf, self.attrs.clone(), Shaping::Advanced));
+            out.push(self.row(&text[..to]));
             segs.push((i, 0));
             return;
         }
@@ -283,7 +323,7 @@ impl View {
                 buf.len()
             };
             let cut = if long { first_cut(&buf[..end]) } else { end };
-            out.push(BufferLine::new(&buf[..cut], LineEnding::Lf, self.attrs.clone(), Shaping::Advanced));
+            out.push(self.row(&buf[..cut]));
             segs.push((i, a));
             buf.drain(..cut);
             a += cut;
@@ -291,6 +331,122 @@ impl View {
                 break;
             }
         }
+    }
+
+    /// A layout line for one segment. With word wrap off, only as much of it as
+    /// reaches past the right edge of the view (see [`View::reach`]).
+    fn row(&self, text: &str) -> BufferLine {
+        #[cfg(test)]
+        if self.whole_rows {
+            return BufferLine::new(text, LineEnding::Lf, self.attrs.clone(), Shaping::Advanced);
+        }
+        let keep = match self.reach() {
+            Some(chars) if text.len() > chars && !may_be_rtl(text) => cut_at(text, chars),
+            _ => text.len(),
+        };
+        BufferLine::new(&text[..keep], LineEnding::Lf, self.attrs.clone(), Shaping::Advanced)
+    }
+
+    /// With word wrap off, the number of characters a row needs to keep to
+    /// reach a quarter of a view past the right edge of the view, assuming
+    /// characters average half an em; rows that turn out short are
+    /// lengthened in [`View::cover_view`]. `None` when rows are kept whole.
+    fn reach(&self) -> Option<usize> {
+        let (Wrap::None, (Some(w), _)) = (self.buf.wrap(), self.buf.size()) else { return None };
+        let px = self.buf.scroll().horizontal + w * 1.25;
+        Some((px / (0.5 * self.buf.metrics().font_size)).ceil() as usize + 16)
+    }
+
+    /// Where segment `k` ends in its document line.
+    fn seg_end(&self, k: usize) -> usize {
+        match self.segs.get(k + 1) {
+            Some(&(line, start)) if line == self.segs[k].0 => start,
+            _ => self.doc.line_len(self.segs[k].0),
+        }
+    }
+
+    /// Whether row `k` holds only the start of its segment.
+    fn is_cut(&self, k: usize) -> bool {
+        self.segs[k].1 + self.buf.lines[k].text().len() < self.seg_end(k)
+    }
+
+    /// The whole text of segment `k`.
+    fn seg_text(&self, k: usize) -> String {
+        let (line, start) = self.segs[k];
+        self.doc.line_slice(line, start, self.seg_end(k))
+    }
+
+    /// Lengthens a cut row to keep `chars` characters, or all of it.
+    fn lengthen(&mut self, k: usize, chars: Option<usize>) -> bool {
+        if !self.is_cut(k) {
+            return false;
+        }
+        let text = self.seg_text(k);
+        let keep = chars.map_or(text.len(), |n| cut_at(&text, n));
+        self.buf.lines[k].set_text(&text[..keep], LineEnding::Lf, self.attrs.clone());
+        self.released_at = None;
+        true
+    }
+
+    /// Makes the cursor's row whole if the cursor is at its cut, so motions
+    /// and scrolling to the cursor see the text after it.
+    fn fill_cursor_row(&mut self) {
+        if let Some(k) = self.at_cut(self.cursor) {
+            self.lengthen(k, None);
+            self.touch();
+        }
+    }
+
+    /// Whether `c` sits at the end of a cut row, where a motion may have
+    /// stopped only because the rest of the segment isn't there.
+    fn at_cut(&self, c: Cursor) -> Option<usize> {
+        if !self.in_window(c) {
+            return None;
+        }
+        let k = self.seg_of(c.line, c.index);
+        (self.is_cut(k) && c.index >= self.segs[k].1 + self.buf.lines[k].text().len()).then_some(k)
+    }
+
+    /// Lengthens visible rows that end before the right edge of the view (the
+    /// view scrolled right, or the font got smaller), and cuts back ones far
+    /// longer than the view needs (it scrolled back left). Returns whether
+    /// any changed.
+    fn cover_view(&mut self) -> bool {
+        let (Some(reach), (Some(w), _)) = (self.reach(), self.buf.size()) else { return false };
+        let edge = self.buf.scroll().horizontal + w + self.line_h();
+        let cursor = self.in_window(self.cursor).then(|| self.doc_to_win(self.cursor));
+        let mut changed = false;
+        // (row, width laid out, where to cut it back to a quarter view past the edge)
+        let rows: Vec<(usize, f32, Option<usize>)> = self
+            .buf
+            .layout_runs()
+            .map(|r| {
+                let back = (r.line_w > edge + 2.0 * w)
+                    .then(|| r.glyphs.iter().find(|g| g.x >= edge + w / 4.0).map(|g| g.start))
+                    .flatten();
+                (r.line_i, r.line_w, back)
+            })
+            .collect();
+        for (k, line_w, back) in rows {
+            if line_w < edge && self.is_cut(k) {
+                let have = self.buf.lines[k].text().chars().count();
+                changed |= self.lengthen(k, Some(reach.max(2 * have)));
+            } else if let Some(i) = back
+                && !may_be_rtl(self.buf.lines[k].text())
+            {
+                // Glyphs before `i` lay out the same without the rest, so the
+                // row still reaches past the edge: this can't undo a lengthening.
+                let text = self.buf.lines[k].text();
+                let keep = boundary_from(text, i);
+                if cursor.is_none_or(|c| c.line != k || c.index < keep) {
+                    let kept = text[..keep].to_owned();
+                    self.buf.lines[k].set_text(kept, LineEnding::Lf, self.attrs.clone());
+                    self.released_at = None;
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     /// Forces the buffer to re-run layout. cosmic-text only notices freshly
@@ -404,6 +560,7 @@ impl View {
     pub fn prepare(&mut self, fs: &mut FontSystem) {
         if std::mem::take(&mut self.reveal) {
             self.ensure_cursor_window();
+            self.fill_cursor_row();
             let wc = self.doc_to_win(self.cursor);
             self.buf.shape_until_cursor(fs, wc, true);
         } else {
@@ -412,14 +569,22 @@ impl View {
         if self.sync_window() {
             self.buf.shape_until_scroll(fs, true);
         }
+        // Each pass at least doubles the short rows, so this settles quickly.
+        for _ in 0..8 {
+            if !self.cover_view() {
+                break;
+            }
+            self.touch();
+            self.buf.shape_until_scroll(fs, true);
+        }
         self.clamp_top(fs);
         self.release_offscreen();
     }
 
     /// Frees the shaping and layout memory of every line, for a tab going into
-    /// the background: with word wrap off, a screen of long lines holds a full
-    /// segment's glyphs per row, around 20 MB. The visible lines are laid out
-    /// again when the tab is next drawn.
+    /// the background: a screen of long lines can hold several MB of glyphs
+    /// (wrap on, or wrap off and scrolled far right). The visible lines are
+    /// laid out again when the tab is next drawn.
     pub fn release_layout(&mut self) {
         let lines = std::mem::take(&mut self.buf.lines);
         self.buf.lines = lines
@@ -793,12 +958,34 @@ impl View {
         self.cursor = new;
         self.cursor_x = x;
         self.reveal = true;
+        // A page motion moves from what's on screen: bring the view along now,
+        // so a second press before the next frame (a held key) goes a page further.
+        if matches!(m, Motion::PageUp | Motion::PageDown) {
+            self.prepare(fs);
+        }
     }
 
     /// Applies a cosmic-text motion to the cursor, in document coordinates. The
     /// end of one segment and the start of the next are the same document
     /// position, so a motion that lands on that boundary is applied again.
+    ///
+    /// A motion that stops at the end of a cut row (see [`View::row`]) is done
+    /// again with that row made whole.
     fn seg_motion(&mut self, fs: &mut FontSystem, m: Motion, x: Option<i32>) -> Option<(Cursor, Option<i32>)> {
+        self.fill_cursor_row();
+        loop {
+            let r = self.seg_motion_once(fs, m, x)?;
+            match self.at_cut(r.0) {
+                Some(k) => {
+                    self.lengthen(k, None);
+                    self.touch();
+                }
+                None => return Some(r),
+            }
+        }
+    }
+
+    fn seg_motion_once(&mut self, fs: &mut FontSystem, m: Motion, x: Option<i32>) -> Option<(Cursor, Option<i32>)> {
         let from = (self.cursor.line, self.cursor.index);
         let mut wc = self.doc_to_win(self.cursor);
         let mut x = x;
@@ -814,12 +1001,23 @@ impl View {
     }
 
     /// `x`/`y` are relative to the text origin (horizontal scroll already added).
-    fn hit(&self, x: f32, y: f32) -> Option<Cursor> {
-        self.buf.hit(x, y).map(|c| self.win_to_doc(c))
+    /// A point past the end of a cut row (see [`View::row`]) makes it whole
+    /// first, to find the text that's really there.
+    fn hit(&mut self, fs: &mut FontSystem, x: f32, y: f32) -> Option<Cursor> {
+        loop {
+            let c = self.win_to_doc(self.buf.hit(x, y)?);
+            match self.at_cut(c) {
+                Some(k) => {
+                    self.lengthen(k, None);
+                    self.buf.line_layout(fs, k);
+                }
+                None => return Some(c),
+            }
+        }
     }
 
-    pub fn click(&mut self, x: f32, y: f32, count: u8, extend: bool) {
-        let Some(c) = self.hit(x, y) else { return };
+    pub fn click(&mut self, fs: &mut FontSystem, x: f32, y: f32, count: u8, extend: bool) {
+        let Some(c) = self.hit(fs, x, y) else { return };
         self.doc.break_merge();
         self.cursor_x = None;
         match count {
@@ -847,13 +1045,13 @@ impl View {
     }
 
     /// Whether the point (relative to the text origin) is inside the selection.
-    pub fn point_in_selection(&self, x: f32, y: f32) -> bool {
-        let (Some(c), Some((a, z))) = (self.hit(x, y), self.selection()) else { return false };
+    pub fn point_in_selection(&mut self, fs: &mut FontSystem, x: f32, y: f32) -> bool {
+        let (Some(c), Some((a, z))) = (self.hit(fs, x, y), self.selection()) else { return false };
         (a.line, a.index) <= (c.line, c.index) && (c.line, c.index) < (z.line, z.index)
     }
 
-    pub fn drag(&mut self, x: f32, y: f32) {
-        if let Some(c) = self.hit(x, y) {
+    pub fn drag(&mut self, fs: &mut FontSystem, x: f32, y: f32) {
+        if let Some(c) = self.hit(fs, x, y) {
             self.cursor = c;
             self.reveal = true;
         }
@@ -863,9 +1061,16 @@ impl View {
     pub fn url_at(&self, x: f32, y: f32) -> Option<(usize, Range<usize>, String)> {
         let run = self.buf.layout_runs().find(|r| y >= r.line_top && y < r.line_top + r.line_height)?;
         let g = run.glyphs.iter().find(|g| x >= g.x && x < g.x + g.w)?;
-        let r = search::find_urls(run.text).into_iter().find(|r| g.start >= r.start && g.start < r.end)?;
+        let text = self.link_text(run.line_i, run.text);
+        let r = search::find_urls(&text).into_iter().find(|r| g.start >= r.start && g.start < r.end)?;
         let (line, off) = self.segs[run.line_i];
-        Some((line, r.start + off..r.end + off, run.text[r].to_owned()))
+        Some((line, r.start + off..r.end + off, text[r].to_owned()))
+    }
+
+    /// The text to look for links in on row `k`: the whole segment, even where
+    /// the row is cut short, so a link running past the cut is seen whole.
+    fn link_text<'a>(&self, k: usize, row: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.is_cut(k) { self.seg_text(k).into() } else { row.into() }
     }
 
     // ------------------------------------------------------------ drawing
@@ -923,10 +1128,11 @@ impl View {
             if li != url_line {
                 url_line = li;
                 // (range, suspicious) for each link on this line.
-                urls = search::find_urls(run.text)
+                let text = self.link_text(li, run.text);
+                urls = search::find_urls(&text)
                     .into_iter()
                     .map(|r| {
-                        let bad = linkcheck::is_suspicious(&run.text[r.clone()]);
+                        let bad = linkcheck::is_suspicious(&text[r.clone()]);
                         (r, bad)
                     })
                     .collect();
@@ -1242,7 +1448,18 @@ mod tests {
             if k == 0 || v.segs[k - 1].0 != line {
                 assert_eq!(start, 0, "segment {k} should start its line");
             }
-            assert_eq!(l.text(), v.doc.line_slice(line, start, end), "segment {k} of line {line}");
+            let whole = v.doc.line_slice(line, start, end);
+            if v.buf.wrap() == Wrap::None {
+                // With wrap off, a row may hold just the start of its segment.
+                assert!(whole.starts_with(l.text()), "segment {k} of line {line}: {:?}", l.text());
+            } else {
+                assert_eq!(l.text(), whole, "segment {k} of line {line}");
+            }
+        }
+        // Once the view is prepared, the cursor is never past the cut of its row.
+        if v.in_window(v.cursor) && !v.reveal {
+            let k = v.seg_of(v.cursor.line, v.cursor.index);
+            assert!(!v.is_cut(k) || v.cursor.index - v.segs[k].1 < v.buf.lines[k].text().len(), "cursor past a cut");
         }
     }
 
@@ -1415,5 +1632,134 @@ mod tests {
         // Scrolling a single huge line works in segment units.
         let (total, _) = v.scroll_info();
         assert_eq!(total, v.window_len());
+    }
+
+    /// What's visible: (document line, byte, x) of each glyph inside the view,
+    /// the cursor and selection, and the scroll position.
+    fn visible(v: &View) -> (Vec<(usize, usize, i32)>, Cursor, Option<Cursor>, i32, (usize, usize)) {
+        let (w, h) = (v.buf.size().0.unwrap(), v.buf.scroll().horizontal);
+        let mut glyphs = Vec::new();
+        for run in v.buf.layout_runs() {
+            let (line, start) = v.segs[run.line_i];
+            for g in run.glyphs {
+                if g.x + g.w >= h && g.x + g.w <= h + w {
+                    glyphs.push((line, start + g.start, (g.x * 4.0).round() as i32));
+                }
+            }
+        }
+        (glyphs, v.cursor, v.anchor, h.round() as i32, v.scroll_info())
+    }
+
+    #[test]
+    fn cut_rows_look_and_behave_like_whole_ones() {
+        // With wrap off, rows hold only what reaches past the right edge of the
+        // view. Random clicks, motions, scrolling and edits must give exactly
+        // what whole rows give: the same glyphs in the same places, cursor,
+        // selection and scroll position.
+        let mut text = String::new();
+        for i in 0..60 {
+            let line = match i % 8 {
+                0 => "short".to_string(),
+                1 => "word, ".repeat(140),                      // 840 bytes: one row
+                2 => "a\tb\tcolumn\t".repeat(300),              // tabs, several segments
+                3 => "lorem ipsum dolor sit amet ".repeat(800), // 21 KB: ten segments
+                4 => "naïve café 日本語 e\u{301} ".repeat(150), // multi-byte, wide, combining
+                5 => "see https://example.com/a?q=1 and ".repeat(90),
+                6 => "שלום עולם hello ".repeat(150), // right-to-left
+                _ => String::new(),
+            };
+            text += &line;
+            text.push('\n');
+        }
+        let mut fs = FontSystem::new();
+        let make = |fs: &mut FontSystem, whole: bool| {
+            let mut v = View::new(fs, "", false);
+            v.whole_rows = whole;
+            v.set_geometry(14.0, 18.0, 500.0, 18.0 * 15.0, false);
+            v.set_text(&text);
+            v.prepare(fs);
+            v
+        };
+        let (mut cut, mut whole) = (make(&mut fs, false), make(&mut fs, true));
+        let mut seed: u64 = 0x5eed;
+        let mut rnd = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let motions = [
+            Motion::Left,
+            Motion::Right,
+            Motion::Up,
+            Motion::Down,
+            Motion::Home,
+            Motion::End,
+            Motion::PageUp,
+            Motion::PageDown,
+            Motion::NextWord,
+            Motion::PreviousWord,
+        ];
+        for step in 0..600 {
+            let op = rnd(100);
+            let (mx, my) = (rnd(520) as f32, rnd(270) as f32);
+            let m = motions[rnd(motions.len() as u64) as usize];
+            let (sh, sv, shift) = (rnd(4000) as f32 - 1000.0, rnd(400) as f32 - 200.0, rnd(3) == 0);
+            for v in [&mut cut, &mut whole] {
+                let h = v.h_scroll();
+                match op {
+                    0..40 => v.motion(&mut fs, m, shift),
+                    40..55 => v.click(&mut fs, mx + h, my, 1 + (op % 3) as u8, shift),
+                    55..65 => v.scroll_h(sh),
+                    65..72 => v.scroll_px(sv),
+                    72..76 => v.motion(&mut fs, Motion::BufferEnd, shift),
+                    76..80 => v.motion(&mut fs, Motion::BufferStart, false),
+                    80..90 => v.type_text("x"),
+                    90..95 => v.backspace(),
+                    _ => v.drag(&mut fs, mx + h + 300.0, my),
+                }
+                v.prepare(&mut fs);
+            }
+            assert_mirrors(&cut);
+            let (a, b) = (visible(&cut), visible(&whole));
+            assert_eq!(a.1, b.1, "step {step} (op {op}, {m:?}): cursor");
+            assert_eq!(a.2, b.2, "step {step} (op {op}): selection");
+            assert_eq!(a.3, b.3, "step {step} (op {op}): horizontal scroll");
+            assert_eq!(a.4, b.4, "step {step} (op {op}): vertical scroll");
+            assert_eq!(a.0, b.0, "step {step} (op {op}): visible glyphs");
+            assert_eq!(
+                cut.doc.text_range(Cursor::default(), cut.doc.end()).len(),
+                whole.doc.text_range(Cursor::default(), whole.doc.end()).len()
+            );
+        }
+        // And it holds far less: rows are cut to the view.
+        let held = |v: &View| v.buf.lines.iter().map(|l| l.text().len()).sum::<usize>();
+        let (cut, whole) = (make(&mut fs, false), make(&mut fs, true));
+        assert!(held(&cut) * 3 < held(&whole), "{} vs {} bytes", held(&cut), held(&whole));
+    }
+
+    #[test]
+    fn page_keys_pressed_before_a_frame_still_go_a_page_each() {
+        // A held Page Down can press again before the view has been redrawn.
+        // Each press must still move a page, as when a frame came between.
+        let text: Vec<String> = (0..400)
+            .map(|i| if i % 3 == 0 { format!("{i} {}", "long line, ".repeat(60)) } else { format!("{i}") })
+            .collect();
+        for wrap in [false, true] {
+            let mut ends = Vec::new();
+            for frames in [true, false] {
+                let (mut fs, mut v) = view(&text.join("\n"));
+                v.set_geometry(14.0, 18.0, 400.0, 18.0 * 20.0, wrap);
+                v.prepare(&mut fs);
+                for _ in 0..4 {
+                    v.motion(&mut fs, Motion::PageDown, false);
+                    if frames {
+                        v.prepare(&mut fs);
+                    }
+                }
+                v.prepare(&mut fs);
+                ends.push((v.cursor.line, v.cursor.index, v.top_pos()));
+            }
+            assert_eq!(ends[0], ends[1], "wrap {wrap}");
+            assert!(ends[0].0 > 8, "wrap {wrap}: only reached {:?}", ends[0]);
+        }
     }
 }

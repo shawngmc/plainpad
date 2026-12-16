@@ -271,6 +271,15 @@ These choices keep memory use, CPU use and dependencies small. Some trade away p
   just the segment being edited. A 5-million-character line now opens in ~55 ms, and a keystroke costs ~3 ms.
   Like classic Notepad (which did this at 1,024 characters), such lines wrap at a segment boundary even with
   word wrap off. A link that straddles a segment boundary isn't recognised as one.
+- **With word wrap off, only what's in view across is laid out.** A row of a long line holds just the start
+  of its segment, up to a quarter of a window past the right edge; the rest is added when you scroll right,
+  or the cursor or a click goes there, and cut back again once you scroll back left. Since a row is always
+  cut from its start, what it keeps lays out exactly as the whole segment would, so positions, tab stops,
+  clicks and cursor motions are unchanged (a test checks this against whole rows through random edits,
+  clicks, motions and scrolling). Links are still found in the whole segment. Rows that may hold
+  right-to-left text are kept whole, since they lay out differently when cut. Paging through a file of
+  50 KB lines in a 1600×1000 window went from 30 MB of layout to 5 MB, and from about 50 ms to 25 ms of CPU
+  per Page Down.
 - **Repaints only when something changes.** Moving the mouse repaints only if the hovered URL, the menu
   highlight or a drag actually changes.
 - **The document is stored in a rope (`ropey`), outside the layout engine.** The whole text lives in a
@@ -344,6 +353,11 @@ Measured on Linux/X11 with a release build:
 None open right now.
 
 Recently fixed:
+- Pressing Page Down or Page Up again before the screen had redrawn (holding the key, or a busy moment)
+  moved less than a page: the next press started from the old view. The view now follows the cursor at once.
+- With word wrap off, a screen of long lines held about 30 MB of layout and made each Page Down take about
+  50 ms, as every row was laid out across its whole 2 KB segment (see "With word wrap off, only what's in
+  view across is laid out"). It's now about 5 MB and 25 ms.
 - Selecting part of a very long line and pressing Ctrl+F (or pasting a long line into the Find box) could
   take 220+ MB and make each keystroke in the box take seconds. The box laid out its whole text twice per
   keystroke and cached each version. Text boxes now hold at most 2,048 characters (like Notepad++'s Find
@@ -413,10 +427,9 @@ Recently fixed:
       (deferred; see C3 below for measurements)
 - [ ] Accessibility support for screen readers (AccessKit)
 - [ ] Detect BOM-less UTF-16 files
-- [ ] With word wrap off, lay out only the visible part of a long line. Each row is a whole 2 KB display
-      segment, shaped in full though only a screenful of it shows, so a screen of long lines holds about
-      20 MB of glyph data while it's in view (it's freed when you scroll away or switch tabs). Shorter
-      segments when wrap is off, or shaping just the visible columns, would cut that to a few MB.
+- [x] With word wrap off, lay out only the visible part of a long line (see "With word wrap off, only what's
+      in view across is laid out"). Still whole: rows scrolled far right (each is laid out from its start),
+      and rows that may hold right-to-left text.
 - [ ] Shape and run the bidi algorithm across a whole long line, not per 2 KB display segment: today a
       ligature or Arabic joining across a segment boundary, or right-to-left runs crossing one, may draw wrongly
 - [ ] Decide what the status bar's column means: it counts code points, so a decomposed accented letter counts
