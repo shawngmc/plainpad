@@ -353,6 +353,10 @@ Measured on Linux/X11 with a release build:
 None open right now.
 
 Recently fixed:
+- On macOS, Chinese text in the default font could vanish from the line it was on, and with word wrap off,
+  moving the cursor past it scrolled the view off to infinity. The fallback font picked for it, "GB18030
+  Bitmap", has no horizontal metrics, which cosmic-text turns into infinite glyph widths. Fonts without
+  them are now left out of the font list (checking costs about 1 ms at startup).
 - Pressing Page Down or Page Up again before the screen had redrawn (holding the key, or a busy moment)
   moved less than a page: the next press started from the old view. The view now follows the cursor at once.
 - With word wrap off, a screen of long lines held about 30 MB of layout and made each Page Down take about

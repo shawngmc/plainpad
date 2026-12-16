@@ -354,7 +354,8 @@ impl View {
     fn reach(&self) -> Option<usize> {
         let (Wrap::None, (Some(w), _)) = (self.buf.wrap(), self.buf.size()) else { return None };
         let px = self.buf.scroll().horizontal + w * 1.25;
-        Some((px / (0.5 * self.buf.metrics().font_size)).ceil() as usize + 16)
+        // Saturates: a font with broken metrics could make the scroll infinite.
+        Some(((px / (0.5 * self.buf.metrics().font_size)).ceil() as usize).saturating_add(16))
     }
 
     /// Where segment `k` ends in its document line.
@@ -1199,7 +1200,7 @@ mod tests {
     use super::*;
 
     fn view(text: &str) -> (FontSystem, View) {
-        let mut fs = FontSystem::new();
+        let mut fs = crate::gfx::font_system();
         let mut v = View::new(&mut fs, "", true);
         v.set_geometry(14.0, 18.0, 400.0, 18.0 * 20.0, true);
         v.set_text(text);
@@ -1402,7 +1403,7 @@ mod tests {
 
     #[test]
     fn deleting_to_fit_shows_the_top() {
-        let mut fs = FontSystem::new();
+        let mut fs = crate::gfx::font_system();
         let mut v = View::new(&mut fs, "", true);
         // A view height that isn't a whole number of lines, as in a real window.
         v.set_geometry(14.0, 18.0, 400.0, 18.0 * 20.0 + 9.0, true);
@@ -1671,7 +1672,7 @@ mod tests {
             text += &line;
             text.push('\n');
         }
-        let mut fs = FontSystem::new();
+        let mut fs = crate::gfx::font_system();
         let make = |fs: &mut FontSystem, whole: bool| {
             let mut v = View::new(fs, "", false);
             v.whole_rows = whole;

@@ -487,7 +487,7 @@ mod tests {
 
     #[test]
     fn single_pass_shaping_and_long_line_segmentation() {
-        let mut fs = FontSystem::new();
+        let mut fs = crate::gfx::font_system();
         let mut cache = SwashCache::new();
         let page = PageSetup { w_in: 8.5, h_in: 11.0, margin_in: 0.75, dpi: 72.0 };
         let calls = Cell::new(0usize);

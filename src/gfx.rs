@@ -161,6 +161,50 @@ impl<'a> Canvas<'a> {
 }
 
 #[inline]
+/// The system fonts, less any that text can't be laid out with. Fonts without
+/// horizontal metrics (`hhea`/`hmtx`), such as macOS's bitmap-only "GB18030
+/// Bitmap", give their glyphs infinite widths in cosmic-text, and being
+/// monospaced, that one was picked for Chinese text in the default font: the
+/// line vanished and scrolling across it went to infinity.
+pub fn font_system() -> FontSystem {
+    let mut fs = FontSystem::new();
+    let db = fs.db_mut();
+    // Faces of one file together, so each file is mapped once.
+    let mut faces: Vec<_> = db
+        .faces()
+        .map(|f| {
+            let path = match &f.source {
+                cosmic_text::fontdb::Source::File(p) | cosmic_text::fontdb::Source::SharedFile(p, _) => Some(p),
+                cosmic_text::fontdb::Source::Binary(_) => None,
+            };
+            (path.cloned(), f.id, f.index)
+        })
+        .collect();
+    faces.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut unusable = Vec::new();
+    for group in faces.chunk_by(|a, b| a.0.is_some() && a.0 == b.0) {
+        db.with_face_data(group[0].1, |data, _| {
+            let bad = group.iter().filter(|f| !has_tables(data, f.2, &[*b"hhea", *b"hmtx"]));
+            unusable.extend(bad.map(|f| f.1));
+        });
+    }
+    for id in unusable {
+        db.remove_face(id);
+    }
+    fs
+}
+
+/// Whether face `index` of the font file (or collection) `data` has all of
+/// `tags` in its table directory.
+fn has_tables(data: &[u8], index: u32, tags: &[[u8; 4]]) -> bool {
+    let u32_at = |o: usize| data.get(o..o + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let dir = if data.starts_with(b"ttcf") { u32_at(12 + 4 * index as usize) } else { Some(0) };
+    let Some(dir) = dir.map(|d| d as usize) else { return false };
+    let Some(n) = data.get(dir + 4..dir + 6).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize) else { return false };
+    let has = |tag: &[u8; 4]| (0..n).any(|i| data.get(dir + 12 + 16 * i..dir + 16 + 16 * i) == Some(&tag[..]));
+    tags.iter().all(has)
+}
+
 fn mix(dst: u32, src: u32, a: u32) -> u32 {
     let ia = 255 - a;
     let rb = ((src & 0xFF00FF) * a + (dst & 0xFF00FF) * ia + 0x800080) >> 8 & 0xFF00FF;
@@ -196,7 +240,7 @@ impl Gfx {
     }
     pub fn new() -> Self {
         Self {
-            fs: FontSystem::new(),
+            fs: font_system(),
             cache: SwashCache::new(),
             ui: HashMap::new(),
             ui_old: HashMap::new(),
@@ -329,6 +373,48 @@ fn draw(fs: &mut FontSystem, cache: &mut SwashCache, cv: &mut Canvas, b: &Buffer
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A font file's header and table directory, with `tags` as its tables.
+    fn sfnt(tags: &[&[u8; 4]]) -> Vec<u8> {
+        let mut f = b"true".to_vec();
+        f.extend((tags.len() as u16).to_be_bytes());
+        f.extend([0; 6]);
+        for t in tags {
+            f.extend(*t);
+            f.extend([0; 12]);
+        }
+        f
+    }
+
+    #[test]
+    fn fonts_without_horizontal_metrics_are_left_out() {
+        let need = [*b"hhea", *b"hmtx"];
+        // The table list of macOS's "GB18030 Bitmap".
+        let bitmap = sfnt(&[b"OS/2", b"bdat", b"bhed", b"bloc", b"cmap", b"maxp", b"meta", b"name", b"post"]);
+        let normal = sfnt(&[b"OS/2", b"cmap", b"glyf", b"head", b"hhea", b"hmtx", b"loca", b"maxp", b"name"]);
+        assert!(!has_tables(&bitmap, 0, &need));
+        assert!(has_tables(&normal, 0, &need));
+        assert!(!has_tables(&normal[..40], 0, &need), "a cut-off directory");
+        // A collection holding both, in either order.
+        let ttc = |a: &[u8], b: &[u8]| {
+            let mut f = b"ttcf\0\x01\0\0\0\0\0\x02".to_vec();
+            f.extend(20u32.to_be_bytes());
+            f.extend((20 + a.len() as u32).to_be_bytes());
+            [f, a.to_vec(), b.to_vec()].concat()
+        };
+        let c = ttc(&bitmap, &normal);
+        assert!(!has_tables(&c, 0, &need) && has_tables(&c, 1, &need));
+        let c = ttc(&normal, &bitmap);
+        assert!(has_tables(&c, 0, &need) && !has_tables(&c, 1, &need));
+        assert!(!has_tables(&c, 2, &need), "no such face");
+        assert!(!has_tables(b"", 0, &need));
+        // And every font on this system that's kept can be laid out.
+        let fs = font_system();
+        assert!(fs.db().len() > 0);
+        for f in fs.db().faces() {
+            assert_eq!(fs.db().with_face_data(f.id, |d, i| has_tables(d, i, &need)), Some(true));
+        }
+    }
 
     #[test]
     fn one_off_labels_dont_evict_the_rest() {
