@@ -445,6 +445,22 @@ impl App {
 impl App {
     /// Work that follows any event: quitting, creating a window for a
     /// detached tab, repainting, and dropping closed windows.
+    /// Keeps all tabs' undo history within the shared budget: background tabs
+    /// give up their oldest steps first, those with the most history first,
+    /// then the tab in use. Every tab keeps its most recent step.
+    fn trim_undo_history(&mut self) {
+        if document::history_total() <= document::SHARED_UNDO_BUDGET {
+            return;
+        }
+        let active = self.win.active;
+        let (mut current, mut background) = (Vec::new(), Vec::new());
+        for (i, t) in self.win.tabs.iter_mut().enumerate() {
+            if i == active { current.push(&mut t.view.doc) } else { background.push(&mut t.view.doc) }
+        }
+        background.extend(self.others.iter_mut().flat_map(|w| w.tabs.iter_mut().map(|t| &mut t.view.doc)));
+        document::trim_shared(background, current);
+    }
+
     fn after_event(&mut self, el: &ActiveEventLoop) {
         if self.exit {
             self.settings.save();
@@ -452,6 +468,7 @@ impl App {
             return;
         }
         self.autosave_check();
+        self.trim_undo_history();
         if let Some(sp) = self.spawn.take() {
             let mut win = Win::new(vec![sp.tab]);
             self.open_window(el, &mut win, sp.pos, Some(sp.size));

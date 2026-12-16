@@ -5,18 +5,80 @@
 use cosmic_text::Cursor;
 use ropey::Rope;
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
-/// Undo and redo history may use about this much memory together; beyond it the
-/// oldest undo steps are dropped (the most recent step is always kept).
-const UNDO_BUDGET: usize = 64 * 1024 * 1024;
+/// One document's undo and redo history may use about this much memory; beyond
+/// it, steps are dropped (redo steps first, then the oldest undo steps; the most
+/// recent undo step is always kept).
+const UNDO_BUDGET: usize = 16 * 1024 * 1024;
+
+/// All documents' history together may use about this much: beyond it, the app
+/// trims background tabs' history first (see [`history_total`]).
+pub const SHARED_UNDO_BUDGET: usize = 32 * 1024 * 1024;
+
+thread_local! {
+    /// Memory used by the history of every document (they all live on the UI thread).
+    static HISTORY_TOTAL: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Memory used by the undo and redo history of every document (approximate).
+pub fn history_total() -> usize {
+    HISTORY_TOTAL.with(Cell::get)
+}
+
+/// Trims history until all documents' together fits [`SHARED_UNDO_BUDGET`]:
+/// the oldest steps of `background` documents first, those with the most
+/// history first, then `current`'s. Each keeps its most recent step.
+pub fn trim_shared(mut background: Vec<&mut Document>, current: Vec<&mut Document>) {
+    let mut excess = history_total().saturating_sub(SHARED_UNDO_BUDGET);
+    background.sort_by_key(|d| std::cmp::Reverse(d.history_bytes));
+    for doc in background.into_iter().chain(current) {
+        if excess == 0 {
+            break;
+        }
+        let limit = doc.history_bytes.saturating_sub(excess);
+        excess = excess.saturating_sub(doc.trim_history(limit));
+    }
+}
+
+/// The shape of a piece of text: enough to find where it ends without a copy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Extent {
+    /// Line breaks in it.
+    breaks: usize,
+    /// Bytes after the last line break (or in all of it, without one).
+    tail: usize,
+}
+
+impl Extent {
+    fn of(text: &str) -> Self {
+        match text.rfind('\n') {
+            None => Extent { breaks: 0, tail: text.len() },
+            Some(i) => Extent { breaks: text.matches('\n').count(), tail: text.len() - i - 1 },
+        }
+    }
+
+    /// Position just past this text when it starts at `start`.
+    fn end(self, start: Cursor) -> Cursor {
+        if self.breaks == 0 {
+            Cursor::new(start.line, start.index + self.tail)
+        } else {
+            Cursor::new(start.line + self.breaks, self.tail)
+        }
+    }
+}
 
 /// One reversible change.
 enum Op {
-    /// `removed` was replaced by `inserted` at `start`.
-    Edit { start: Cursor, removed: String, inserted: String },
+    /// A replacement at `start`. Of its two texts, the one now in the document
+    /// is only described (`present`), since the document holds it; the other is
+    /// kept (`stored`). On the undo stack, `present` is the inserted text and
+    /// `stored` the removed text; undoing or redoing swaps them. So inserting
+    /// (typing, pasting) costs no copy of the text.
+    Edit { start: Cursor, stored: String, present: Extent },
     /// Replace All: many single-line matches replaced by the same text.
     Many(Many),
 }
@@ -37,7 +99,7 @@ impl Op {
     fn bytes(&self) -> usize {
         std::mem::size_of::<Op>()
             + match self {
-                Op::Edit { removed, inserted, .. } => removed.capacity() + inserted.capacity(),
+                Op::Edit { stored, .. } => stored.capacity(),
                 Op::Many(m) => {
                     m.starts.capacity() * std::mem::size_of::<(usize, usize)>()
                         + m.removed.capacity()
@@ -82,10 +144,7 @@ pub fn order(a: Cursor, b: Cursor) -> (Cursor, Cursor) {
 
 /// Position just past `text` when inserted at `start`.
 fn end_of(start: Cursor, text: &str) -> Cursor {
-    match text.rfind('\n') {
-        None => Cursor::new(start.line, start.index + text.len()),
-        Some(i) => Cursor::new(start.line + text.matches('\n').count(), text.len() - i - 1),
-    }
+    Extent::of(text).end(start)
 }
 
 fn normalize(text: &str) -> Cow<'_, str> {
@@ -302,7 +361,10 @@ impl Document {
     fn replace_raw(&mut self, a: Cursor, b: Cursor, text: &str) -> (String, EditResult) {
         self.version += 1;
         let (ca, cb) = (self.char_idx(a), self.char_idx(b));
-        let removed = self.rope.slice(ca..cb).to_string();
+        // Exactly sized: undo history keeps it, and it can be large.
+        let slice = self.rope.slice(ca..cb);
+        let mut removed = String::with_capacity(slice.len_bytes());
+        slice.chunks().for_each(|c| removed.push_str(c));
         let at = self.offset(a);
         self.rope.remove(ca..cb);
         self.rope.insert(ca, text);
@@ -315,12 +377,10 @@ impl Document {
         if self.saved.is_some_and(|s| s > self.depth()) {
             self.saved = None;
         }
-        for g in self.redo.drain(..) {
-            self.history_bytes -= g.bytes;
-        }
+        let freed: usize = self.redo.drain(..).map(|g| g.bytes).sum();
         let at_save = self.saved == Some(self.depth());
         let group = Group::new(ops);
-        self.history_bytes += group.bytes;
+        self.set_history(self.history_bytes - freed + group.bytes);
         match self.undo.back_mut() {
             Some(g) if merge && self.can_merge && !at_save => {
                 g.bytes += group.bytes;
@@ -329,21 +389,39 @@ impl Document {
             _ => self.undo.push_back(group),
         }
         self.can_merge = merge;
-        self.enforce_budget();
+        self.trim_history(UNDO_BUDGET);
     }
 
-    /// Drops the oldest undo steps while history exceeds the budget.
-    fn enforce_budget(&mut self) {
-        let mut dropped = false;
-        while self.history_bytes > UNDO_BUDGET && self.undo.len() > 1 {
-            let g = self.undo.pop_front().expect("len > 1");
-            self.history_bytes -= g.bytes;
-            self.evicted += 1;
-            dropped = true;
+    /// Updates this document's history size, and the total over all documents.
+    fn set_history(&mut self, bytes: usize) {
+        HISTORY_TOTAL.with(|t| t.set(t.get() - self.history_bytes + bytes));
+        self.history_bytes = bytes;
+    }
+
+    /// Drops history steps while it uses more than `limit` bytes: redo steps
+    /// first, furthest first (redoing a big paste can be done by pasting
+    /// again), then the oldest undo steps, keeping the most recent one. Returns
+    /// the bytes freed.
+    pub fn trim_history(&mut self, limit: usize) -> usize {
+        let before = self.history_bytes;
+        let mut bytes = before;
+        while bytes > limit && (!self.redo.is_empty() || self.undo.len() > 1) {
+            if !self.redo.is_empty() {
+                bytes -= self.redo.remove(0).bytes;
+                // A saved state among the dropped redo steps can't be reached any more.
+                if self.saved.is_some_and(|s| s > self.depth() + self.redo.len()) {
+                    self.saved = None;
+                }
+            } else {
+                bytes -= self.undo.pop_front().expect("len > 1").bytes;
+                self.evicted += 1;
+            }
         }
-        if dropped {
+        if bytes < before {
+            self.set_history(bytes);
             crate::mem::trim();
         }
+        before - bytes
     }
 
     /// Memory used by undo/redo history (approximate).
@@ -359,7 +437,7 @@ impl Document {
         let text = normalize(text);
         let (removed, res) = self.replace_raw(a, b, &text);
         if !(removed.is_empty() && text.is_empty()) {
-            self.record(vec![Op::Edit { start: a, removed, inserted: text.into_owned() }], merge);
+            self.record(vec![Op::Edit { start: a, stored: removed, present: Extent::of(&text) }], merge);
         }
         res
     }
@@ -378,7 +456,7 @@ impl Document {
             let mut ops = Vec::with_capacity(ranges.len());
             for &(a, b) in ranges.iter().rev() {
                 let (removed, _) = self.replace_raw(a, b, &text);
-                ops.push(Op::Edit { start: a, removed, inserted: text.to_string() });
+                ops.push(Op::Edit { start: a, stored: removed, present: Extent::of(&text) });
             }
             self.record(ops, false);
             return;
@@ -397,13 +475,21 @@ impl Document {
         self.record(vec![Op::Many(p.many)], false);
     }
 
+    /// Puts back the stored text of an edit in place of the present one, keeping
+    /// the text it takes out instead (undo and redo are the same swap).
+    /// Returns the end of the text put back, where the cursor goes.
+    fn swap(&mut self, start: Cursor, stored: &mut String, present: &mut Extent) -> Cursor {
+        let back = Extent::of(stored);
+        let (taken, _) = self.replace_raw(start, present.end(start), stored);
+        *stored = taken;
+        *present = back;
+        back.end(start)
+    }
+
     /// Reverts one op, returning where the cursor should go.
-    fn revert(&mut self, op: &Op) -> Cursor {
+    fn revert(&mut self, op: &mut Op) -> Cursor {
         match op {
-            Op::Edit { start, removed, inserted } => {
-                self.replace_raw(*start, end_of(*start, inserted), removed);
-                end_of(*start, removed)
-            }
+            Op::Edit { start, stored, present } => self.swap(*start, stored, present),
             Op::Many(m) if rebuild_pays(m, &self.rope) => {
                 self.version += 1;
                 self.journal_break();
@@ -428,12 +514,9 @@ impl Document {
     }
 
     /// Re-applies one op, returning where the cursor should go.
-    fn reapply(&mut self, op: &Op) -> Cursor {
+    fn reapply(&mut self, op: &mut Op) -> Cursor {
         match op {
-            Op::Edit { start, removed, inserted } => {
-                self.replace_raw(*start, end_of(*start, removed), inserted);
-                end_of(*start, inserted)
-            }
+            Op::Edit { start, stored, present } => self.swap(*start, stored, present),
             Op::Many(m) if rebuild_pays(m, &self.rope) => {
                 self.version += 1;
                 self.journal_break();
@@ -457,33 +540,41 @@ impl Document {
     }
 
     pub fn undo(&mut self) -> Option<Cursor> {
-        let group = self.undo.pop_back()?;
+        let mut group = self.undo.pop_back()?;
         let mut cursor = Cursor::default();
-        for op in group.ops.iter().rev() {
+        for op in group.ops.iter_mut().rev() {
             cursor = self.revert(op);
         }
-        let big = group.bytes > 1024 * 1024;
+        let group = self.restore(group);
         self.redo.push(group);
-        self.can_merge = false;
-        if big {
-            crate::mem::trim(); // a large step allocated and freed temporary text
-        }
+        // Undoing an insertion keeps its text for redo, which may go over budget.
+        self.trim_history(UNDO_BUDGET);
         Some(cursor)
     }
 
     pub fn redo(&mut self) -> Option<Cursor> {
-        let group = self.redo.pop()?;
+        let mut group = self.redo.pop()?;
         let mut cursor = Cursor::default();
-        for op in &group.ops {
+        for op in &mut group.ops {
             cursor = self.reapply(op);
         }
-        let big = group.bytes > 1024 * 1024;
+        let group = self.restore(group);
         self.undo.push_back(group);
-        self.can_merge = false;
-        if big {
-            crate::mem::trim();
-        }
+        self.trim_history(UNDO_BUDGET);
         Some(cursor)
+    }
+
+    /// Accounts for a step whose ops were just swapped (undone or redone): what
+    /// it keeps changed.
+    fn restore(&mut self, mut group: Group) -> Group {
+        let before = group.bytes;
+        group.bytes = group.ops.iter().map(Op::bytes).sum();
+        self.set_history(self.history_bytes - before + group.bytes);
+        self.can_merge = false;
+        if before.max(group.bytes) > 1024 * 1024 {
+            crate::mem::trim(); // a large step allocated and freed temporary text
+        }
+        group
     }
 
     pub fn can_undo(&self) -> bool {
@@ -715,6 +806,12 @@ impl<'a> Walk<'a> {
     }
 }
 
+impl Drop for Document {
+    fn drop(&mut self) {
+        self.set_history(0);
+    }
+}
+
 /// Builds the result of replacing every range in `matches` (absolute byte
 /// ranges, ascending, non-overlapping, none containing a line break) with
 /// `text` (no line breaks either), in one pass over the rope. This can run on
@@ -853,22 +950,152 @@ mod tests {
 
     #[test]
     fn history_budget_drops_oldest_steps() {
+        // Select all and paste, 40 times: each step keeps the text it replaced.
+        let mb = 1024 * 1024;
+        let chunk = |i: usize| ((b'a' + (i % 26) as u8) as char).to_string().repeat(4 * mb);
         let mut d = Document::new("");
-        let chunk = "x".repeat(4 * 1024 * 1024);
-        for _ in 0..40 {
-            d.replace(d.end(), d.end(), &chunk, false);
+        for i in 0..40 {
+            d.replace(Cursor::new(0, 0), d.end(), &chunk(i), false);
         }
-        assert!(d.history_bytes() <= UNDO_BUDGET + chunk.len() * 2);
+        assert!(d.history_bytes() <= UNDO_BUDGET + 4 * mb + 1024, "{} bytes", d.history_bytes());
         // Undo works for the steps that remain, then stops; the saved (empty)
         // state is no longer reachable, so the document stays modified.
         let mut steps = 0;
         while d.undo().is_some() {
             steps += 1;
+            assert_eq!(d.to_string_eol("\n"), chunk(39 - steps));
         }
-        assert!((10..40).contains(&steps), "{steps} steps kept");
+        assert!((2..=4).contains(&steps), "{steps} steps kept");
         assert!(d.is_dirty());
-        assert_eq!(d.len_lines(), 1);
-        assert_eq!(d.line_len(0), (40 - steps) * chunk.len());
+        // Redoing them all gets back to the last paste.
+        while d.redo().is_some() {}
+        assert_eq!(d.to_string_eol("\n"), chunk(39));
+    }
+
+    #[test]
+    fn pasting_keeps_no_copy_and_earlier_steps_survive() {
+        let mut d = Document::new("hello");
+        for w in [" big", " wide", " world"] {
+            d.replace(d.end(), d.end(), w, false);
+        }
+        let paste = "twenty megabytes of text\n".repeat(20 * 1024 * 1024 / 25);
+        d.replace(d.end(), d.end(), &paste, false);
+        // The pasted text is only in the document, not in the history.
+        assert!(d.history_bytes() < 1024, "{} bytes", d.history_bytes());
+        assert_eq!(history_total(), d.history_bytes());
+        // Undo takes the paste out. Its text would be kept for redo, but that's
+        // over budget, so it's the redo step that goes, not the earlier steps.
+        d.undo();
+        assert_eq!(d.to_string_eol("\n"), "hello big wide world");
+        assert!(!d.can_redo());
+        assert!(d.history_bytes() < 1024);
+        for want in ["hello big wide", "hello big", "hello"] {
+            d.undo();
+            assert_eq!(d.to_string_eol("\n"), want);
+        }
+        assert!(!d.is_dirty());
+        // A small paste can be redone after undoing it.
+        d.replace(d.end(), d.end(), "\nsmall\npaste", false);
+        d.undo();
+        assert!(d.history_bytes() >= "\nsmall\npaste".len());
+        d.redo();
+        assert_eq!(d.to_string_eol("\n"), "hello\nsmall\npaste");
+        assert!(d.history_bytes() < 1024);
+    }
+
+    #[test]
+    fn undo_redo_restore_every_state() {
+        // Pseudo-random edits of all shapes (typing merged into one step,
+        // multi-line inserts and removals); undo then redo must pass through
+        // every earlier state exactly.
+        let mut seed = 12345u64;
+        let mut rnd = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n.max(1)
+        };
+        let mut d = Document::new("first line\nsecond é line\nthird");
+        let mut states = vec![d.to_string_eol("\n")];
+        for _ in 0..300 {
+            let text = d.to_string_eol("\n");
+            let mut pos = || {
+                let mut i = rnd(text.len() + 1);
+                while !text.is_char_boundary(i) {
+                    i -= 1;
+                }
+                let line = text[..i].matches('\n').count();
+                Cursor::new(line, i - text[..i].rfind('\n').map_or(0, |n| n + 1))
+            };
+            let (a, b) = (pos(), pos());
+            let insert = ["", "x", "ab\ncd", "\n", "é\n\nz", "long text here"][rnd(6)];
+            d.replace(a, b, insert, rnd(3) == 0);
+            if d.undo.len() == states.len() {
+                states.push(d.to_string_eol("\n"));
+            } else {
+                // Merged into the previous step (or nothing changed): it now ends here.
+                *states.last_mut().unwrap() = d.to_string_eol("\n");
+            }
+        }
+        assert_eq!(d.undo.len(), states.len() - 1);
+        for want in states.iter().rev().skip(1) {
+            d.undo();
+            assert_eq!(&d.to_string_eol("\n"), want);
+        }
+        for want in states.iter().skip(1) {
+            d.redo();
+            assert_eq!(&d.to_string_eol("\n"), want);
+        }
+    }
+
+    #[test]
+    fn dropped_redo_step_with_the_saved_state_leaves_it_modified() {
+        let mut d = Document::new("small");
+        d.replace(d.end(), d.end(), &"x".repeat(UNDO_BUDGET + 1), false);
+        d.mark_saved();
+        d.undo(); // the saved text is now only in a redo step, which is dropped
+        assert!(!d.can_redo());
+        assert!(d.is_dirty());
+    }
+
+    #[test]
+    fn history_total_follows_every_document() {
+        let mut a = Document::new("one two three");
+        let mut b = Document::new("four five six");
+        a.replace(Cursor::new(0, 0), Cursor::new(0, 3), "1", false);
+        b.replace(Cursor::new(0, 0), b.end(), "", false);
+        assert_eq!(history_total(), a.history_bytes() + b.history_bytes());
+        b.undo();
+        assert_eq!(history_total(), a.history_bytes() + b.history_bytes());
+        drop(b);
+        assert_eq!(history_total(), a.history_bytes());
+        a = Document::new(""); // the old one is dropped
+        assert_eq!(history_total(), a.history_bytes());
+    }
+
+    #[test]
+    fn shared_budget_trims_background_documents_first() {
+        let mb = 1024 * 1024;
+        // Each step after the first replaces 3 MB, so keeps 3 MB.
+        let doc = |steps: usize| {
+            let mut d = Document::new("");
+            for i in 0..steps {
+                d.replace(Cursor::new(0, 0), d.end(), &i.to_string().repeat(3 * mb), false);
+            }
+            d
+        };
+        // 12 MB, 12 MB and 9 MB of history: 33 MB.
+        let (mut current, mut big, mut small) = (doc(5), doc(5), doc(4));
+        let before = current.history_bytes();
+        assert!(history_total() > SHARED_UNDO_BUDGET);
+        trim_shared(vec![&mut small, &mut big], vec![&mut current]);
+        assert!(history_total() <= SHARED_UNDO_BUDGET, "{} MB", history_total() / mb);
+        assert_eq!(current.history_bytes(), before, "the tab in use isn't trimmed while others can be");
+        assert!(big.history_bytes() < before, "the document with the most history goes first");
+        // With every document over budget on its own, each still keeps its latest step.
+        let (mut a, mut b) = (doc(5), doc(5));
+        trim_shared(vec![&mut a, &mut b], vec![&mut current, &mut big, &mut small]);
+        for d in [&a, &b, &current, &big, &small] {
+            assert!(d.can_undo() || d.can_redo());
+        }
     }
 
     #[test]

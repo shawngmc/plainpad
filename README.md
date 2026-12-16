@@ -259,9 +259,11 @@ These choices keep memory use, CPU use and dependencies small. Some trade away p
   on CJK text now uses 4.5 MB instead of 13.5 MB.
 - **Compact, bounded undo.** Replace All is stored as one record: match positions, the removed text, and one
   copy of the replacement, about 25 bytes per match instead of ~140. 246,706 replacements cost 10 MB instead of
-  34 MB, and undo/redo of it allocates nothing extra. Undo and redo history together are capped at 64 MB. Past
-  that, the oldest undo steps are dropped (the latest is always kept), and a document whose saved state falls
-  out of history correctly stays marked as modified.
+  34 MB, and undo/redo of it allocates nothing extra. Each document's undo and redo history is capped at
+  16 MB, and all tabs' together at 32 MB. Past a document's cap, redo steps go first (redoing a big paste is
+  just pasting again), then the oldest undo steps; past the shared cap, background tabs are trimmed before the
+  tab in use, those with the most history first. Each document always keeps its latest step, and one whose
+  saved state falls out of history correctly stays marked as modified.
 - **Long lines are split for display.** cosmic-text lays out a line as a whole, so a minified file with a
   5-million-character line took 5 s to open, and each keystroke on a 100k+ character line took 100–200 ms.
   Lines over 2,048 bytes are now shown as display segments, broken after a space or punctuation where
@@ -300,7 +302,10 @@ These choices keep memory use, CPU use and dependencies small. Some trade away p
   whole again only after a Replace All, once the log reaches a quarter of the document, or after a failed
   write. Smaller documents are still written whole each time, which is simplest and costs little.
 - **Undo stores changes, not copies.** Each undo step records only what changed, never a snapshot of the
-  document, and consecutive keystrokes are merged into one step per word. Replace All is a single step.
+  document, and consecutive keystrokes are merged into one step per word. Replace All is a single step. Of
+  the two texts in a change, the one in the document is described only by its length; undo and redo keep the
+  other one, swapping them. So typing and pasting cost no copy at all: pasting 20 MB used to use 44 MB (the
+  text plus its undo copy), and now uses 24 MB, back to 1.5 MB after undoing it.
 - **Case-insensitive search doesn't copy the document.** Text is compared character by character in place,
   instead of lowercasing a copy of each line. Only positions where the first character could match are
   tried, which for an ASCII letter is a plain byte comparison.
@@ -339,6 +344,10 @@ Measured on Linux/X11 with a release build:
 None open right now.
 
 Recently fixed:
+- Undo history could hold 64 MB per tab, with no limit across tabs, and kept a copy of everything typed or
+  pasted. It now keeps only the text that's no longer in the document, within 16 MB per tab and 32 MB for all
+  tabs (see "Compact, bounded undo"). Text removed by an edit was also copied into a string grown by doubling,
+  so it could reserve twice its size; it's now sized exactly.
 - Memory could jump by 20–100 MB and stay there after scrolling through a file with very long lines, and
   stay held while the tab was in the background. cosmic-text's pruning of lines scrolled out of view only marks
   their glyph data unused and keeps the memory, so every 2 KB display segment that had ever been laid out kept
