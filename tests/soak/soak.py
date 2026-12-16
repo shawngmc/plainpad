@@ -96,7 +96,7 @@ def live_kb(pid, log):
     blocks), from glibc's malloc_stats, called in the app through gdb. Unlike
     the process's memory, this doesn't depend on fragmentation, so it shows a
     real leak. None if gdb can't attach."""
-    gdb = ["gdb", "-p", str(pid), "-batch", "-ex", "call (void) malloc_stats()"]
+    gdb = ["gdb", "-p", str(pid), "-batch", "-ex", "set language c", "-ex", "call (void) malloc_stats()"]
     if os.geteuid() != 0 and shutil.which("sudo"):
         gdb = ["sudo", "-n", *gdb]  # attaching to a non-child needs privileges on Ubuntu
     try:
@@ -130,7 +130,7 @@ def big_mappings(pid, n=15):
 
 def malloc_info(pid, log):
     """glibc's malloc_info XML (per arena, plus large mapped blocks), via gdb."""
-    gdb = ["gdb", "-p", str(pid), "-batch", "-ex", "call (int) malloc_info(0, stderr)"]
+    gdb = ["gdb", "-p", str(pid), "-batch", "-ex", "set language c", "-ex", "call (int) malloc_info(0, stderr)"]
     if os.geteuid() != 0 and shutil.which("sudo"):
         gdb = ["sudo", "-n", *gdb]
     try:
@@ -186,6 +186,82 @@ def jumped(points):
     return live[-1] > median + max(median * 0.3, 8192)
 
 
+HEAPTRACK = bool(os.environ.get("SOAK_HEAPTRACK"))
+
+
+def app_descendant(root):
+    """The process under `root` (heaptrack's script) running the app binary."""
+    target = os.path.realpath(APP)
+    children = {}
+    for d in Path("/proc").iterdir():
+        if d.name.isdigit():
+            try:
+                ppid = int((d / "stat").read_text().rsplit(")", 1)[1].split()[1])
+            except (OSError, IndexError, ValueError):
+                continue
+            children.setdefault(ppid, []).append(int(d.name))
+    todo = [root]
+    while todo:
+        pid = todo.pop()
+        try:
+            if os.path.realpath(f"/proc/{pid}/exe") == target:
+                return pid
+        except OSError:
+            pass
+        todo.extend(children.get(pid, []))
+    return None
+
+
+def heaptrack_summary(out_dir, top=15):
+    """The allocation sites holding the most memory when the app stopped, as
+    readable call chains (file:line, outside the standard library). The full
+    report is saved next to the recording."""
+    rec = sorted(out_dir.glob("heaptrack.*"), key=lambda p: p.stat().st_size)
+    if not rec:
+        return "heaptrack: no recording found"
+    r = subprocess.run(["heaptrack_print", "-f", str(rec[-1]), "--print-leaks", "1", "--print-peaks", "0",
+                        "--print-allocators", "0", "--print-temporary", "0", "--merge-backtraces", "0",
+                        "-n", "200"], capture_output=True, text=True, timeout=1800)
+    (out_dir / "heaptrack-still-allocated.txt").write_text(r.stdout)
+    entry = re.compile(r"^([\d.]+)([KMG]?)B? leaked over (\d+) calls from")
+    units = {"": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3}
+    sites, cur, total = {}, None, None
+
+    def flush(e):
+        if e:
+            key = " <- ".join(e[2]) or "(standard library only)"
+            size, calls = sites.get(key, (0, 0))
+            sites[key] = (size + e[0], calls + e[1])
+
+    for line in r.stdout.splitlines():
+        m = entry.match(line)
+        if m:
+            flush(cur)
+            cur = [float(m.group(1)) * units[m.group(2)], int(m.group(3)), []]
+            continue
+        if line.startswith("total memory leaked"):
+            total = line.split(":", 1)[1].strip()
+        s = line.strip()
+        if cur is not None and s.startswith("at ") and "/rustc/" not in s and "library/" not in s:
+            # Dependencies as "crate-version/src/file.rs:line"; our own code as "src/file.rs:line".
+            loc = re.sub(r"^.*/registry/src/[^/]+/", "", s[3:])
+            # Some dependency frames are recorded with a bare relative path: mark
+            # those that aren't files of this repository.
+            if loc.startswith("src/") and not (ROOT / loc.rsplit(":", 1)[0]).exists():
+                loc = "(dep) " + loc
+            loc = loc.replace("/home/runner/work/plainpad/plainpad/", "").replace(str(ROOT) + "/", "")
+            if not cur[2] or cur[2][-1] != loc:
+                cur[2].append(loc)
+            if len(cur[2]) == 4:
+                flush(cur)
+                cur = None
+    flush(cur)
+    lines = [f"heaptrack: still allocated when the app stopped: {total or '?'}; largest sites:"]
+    for key, (size, calls) in sorted(sites.items(), key=lambda kv: -kv[1][0])[:top]:
+        lines.append(f"  {size / 1048576:7.2f} MB in {calls:>9,} allocations  {key}")
+    return "\n".join(lines)
+
+
 def cpu_ms(pid):
     f = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
     return (int(f[11]) + int(f[12])) * TICK_MS
@@ -226,7 +302,13 @@ class Soak:
         self.sink_win = self.sink_win[0]
         x("windowsize", self.sink_win, 200, 150)
         x("windowmove", self.sink_win, 1500, 950)
-        self.p = subprocess.Popen([str(APP), *(str(work / f) for f in self.files)], env=env,
+        cmd = [str(APP), *(str(work / f) for f in self.files)]
+        if HEAPTRACK:
+            # heaptrack records every allocation; the summary of what's still
+            # allocated at the end goes in the log (see heaptrack_summary).
+            cmd = ["heaptrack", "-o", str(OUT / "heaptrack"), *cmd]
+        self._pid = None
+        self.p = subprocess.Popen(cmd, env=env,
                                   stdout=self.applog, stderr=subprocess.STDOUT)
         self.main = wait(lambda: self.windows()[:1], 15)
         if not self.main:
@@ -250,6 +332,15 @@ class Soak:
     def windows(self):
         """The tested instance's windows, oldest first."""
         return [w for w in self.all_windows() if w != self.sink_win]
+
+    @property
+    def pid(self):
+        """The app's own process (under heaptrack, self.p is heaptrack's wrapper script)."""
+        if self._pid is None:
+            self._pid = self.p.pid if not HEAPTRACK else wait(lambda: app_descendant(self.p.pid), 30, 0.2)
+            if not self._pid:
+                raise Failure("couldn't find the app's process under heaptrack")
+        return self._pid
 
     def alive(self):
         if self.p.poll() is not None:
@@ -500,12 +591,12 @@ class Soak:
         x("key", "ctrl+w")
         time.sleep(3)
         self.alive()
-        cpu0 = cpu_ms(self.p.pid)
+        cpu0 = cpu_ms(self.pid)
         time.sleep(2)
-        idle = cpu_ms(self.p.pid) - cpu0
-        st = proc_status(self.p.pid)
+        idle = cpu_ms(self.pid) - cpu0
+        st = proc_status(self.pid)
         self.applog.flush()
-        live = live_kb(self.p.pid, OUT / "app.log")
+        live = live_kb(self.pid, OUT / "app.log")
         return {"actions": self.actions, "live_kb": live, "heap_kb": st["RssAnon"], "rss_kb": st["VmRSS"],
                 "peak_rss_kb": st["VmHWM"], "idle_cpu_ms": round(idle), "probe_ms": round(probe_ms)}
 
@@ -530,12 +621,12 @@ class Soak:
                                   "h": geo.get("HEIGHT")})
         sh("import", "-window", "root", str(d / "screen.png"))
         names = {}
-        for t in Path(f"/proc/{self.p.pid}/task").iterdir():
+        for t in Path(f"/proc/{self.pid}/task").iterdir():
             n = (t / "comm").read_text().strip()
             names[n] = names.get(n, 0) + 1
         ev["threads"] = names
-        ev["largest_anonymous_mappings_kb"] = big_mappings(self.p.pid)
-        ev["malloc_info"] = malloc_info(self.p.pid, OUT / "app.log")
+        ev["largest_anonymous_mappings_kb"] = big_mappings(self.pid)
+        ev["malloc_info"] = malloc_info(self.pid, OUT / "app.log")
         # Then each tab: its text length (copied out), and whether it still has
         # undo history, which the checkpoint's reload should have cleared.
         ev["tabs"] = []
@@ -571,6 +662,16 @@ class Soak:
         return d
 
     def close(self):
+        if HEAPTRACK and self._pid and self.p.poll() is None:
+            # Stop the app itself; heaptrack then finishes writing its recording.
+            try:
+                os.kill(self._pid, 9)
+            except ProcessLookupError:
+                pass
+            try:
+                self.p.wait(timeout=120)
+            except subprocess.TimeoutExpired:
+                pass
         for p in (self.p, self.sink):
             if p.poll() is None:
                 p.kill()
@@ -687,6 +788,13 @@ def main():
     finally:
         if soak:
             soak.close()
+        if HEAPTRACK:
+            try:
+                hs = heaptrack_summary(OUT)
+            except (OSError, subprocess.SubprocessError) as e:
+                hs = f"heaptrack: couldn't read the recording: {e}"
+            print(hs, flush=True)
+            verdicts.append("```\n" + hs + "\n```")
         xvfb.kill()
         shutil.rmtree(work, ignore_errors=True)
     verdicts.append(f"seed {args.seed} (rerun with --seed {args.seed}; actions in target/soak/actions.log)")

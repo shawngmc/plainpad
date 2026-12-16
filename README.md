@@ -575,6 +575,11 @@ still has undo history (the checkpoint's reload should have cleared it), the app
 mappings, and glibc's `malloc_info` report. A jump that depends on timing may not happen again when the seed is
 replayed, so this records it the first time.
 
+A manual run can tick **heaptrack**: the app is then built with symbols and run under
+[heaptrack](https://github.com/KDE/heaptrack), and the log ends with the allocation sites still holding the most
+memory when the app stopped, as call chains (`crate/src/file.rs:line`). The full report and recording are in the
+artifact. Locally: `SOAK_HEAPTRACK=1 APP=<binary built with symbols> tests/soak/soak.py`.
+
 It runs nightly in CI (`.github/workflows/soak.yml`), and on demand from the Actions tab with a chosen length
 and seed. The results table goes to the run summary; the action log, the app's log and, on failure, a
 screenshot are kept as an artifact. To reproduce a run, pass its seed.

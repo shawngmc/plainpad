@@ -2,7 +2,9 @@ name: soak
 
 # A long session of random editing that checks memory returns to its starting
 # level (tests/soak/soak.py). Too slow for every push: it runs nightly, and on
-# demand from the Actions tab with a chosen length.
+# demand from the Actions tab with a chosen length. A manual run can also record
+# every allocation with heaptrack and print the sites still holding memory at
+# the end (slower, and built with symbols).
 on:
   schedule:
     - cron: "23 4 * * *"
@@ -14,6 +16,10 @@ on:
       seed:
         description: Random seed (blank for a new one)
         default: ""
+      heaptrack:
+        description: Record allocations with heaptrack
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -28,15 +34,27 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - name: Dependencies
+        env:
+          HEAPTRACK: ${{ inputs.heaptrack && '1' || '' }}
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev \
-            xvfb x11-utils xdotool xclip imagemagick gdb fonts-dejavu-core fonts-noto-cjk
-      - run: cargo build --locked --release
+            xvfb x11-utils xdotool xclip imagemagick gdb fonts-dejavu-core fonts-noto-cjk \
+            ${HEAPTRACK:+heaptrack}
+      - name: Build
+        env:
+          HEAPTRACK: ${{ inputs.heaptrack && '1' || '' }}
+        run: |
+          if [ -n "$HEAPTRACK" ]; then
+            # Symbols, so heaptrack can name the code that allocated.
+            export CARGO_PROFILE_RELEASE_DEBUG=1 CARGO_PROFILE_RELEASE_STRIP=false
+          fi
+          cargo build --locked --release
       - name: Soak
         env:
           MINUTES: ${{ inputs.minutes || '60' }}
           SEED: ${{ inputs.seed }}
+          SOAK_HEAPTRACK: ${{ inputs.heaptrack && '1' || '' }}
         run: python3 tests/soak/soak.py --minutes "$MINUTES" ${SEED:+--seed "$SEED"}
       - if: success() || failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
