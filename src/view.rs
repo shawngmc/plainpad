@@ -571,9 +571,35 @@ impl View {
                 eprintln!("DEBUG inf: whole={} wc={wc:?} seg={:?}", self.whole_rows, self.segs[wc.line]);
                 let text = self.buf.lines[wc.line].text().to_owned();
                 eprintln!("DEBUG row len={} text={:?}", text.len(), &text[..text.len().min(300)]);
-                for l in self.buf.line_layout(fs, wc.line).unwrap() {
+                for l in self.buf.line_layout(fs, wc.line).unwrap().to_vec() {
                     eprintln!("DEBUG layout w={} glyphs={}", l.w, l.glyphs.len());
-                    for g in l.glyphs.iter().filter(|g| !g.x.is_finite() || !g.w.is_finite()).take(10) {
+                    for g in l.glyphs.iter().filter(|g| !g.x.is_finite() || !g.w.is_finite()).take(2) {
+                        if let Some(face) = fs.db().face(g.font_id) {
+                            eprintln!(
+                                "DEBUG face {:?} {:?} mono={} path={:?}",
+                                face.families, face.post_script_name, face.monospaced, face.source
+                            );
+                        }
+                        if let Some(f) = fs.get_font(g.font_id, cosmic_text::Weight::NORMAL) {
+                            let sw = f.as_swash();
+                            let m = sw.metrics(&[]);
+                            eprintln!(
+                                "DEBUG font upem={} mono_em={:?} adv={} adv_unit={}",
+                                m.units_per_em,
+                                f.monospace_em_width(),
+                                sw.glyph_metrics(&[]).scale(1.0).advance_width(g.glyph_id),
+                                sw.glyph_metrics(&[]).advance_width(g.glyph_id)
+                            );
+                        }
+                        let sh = self.buf.lines[wc.line].shape_opt().unwrap();
+                        for w in sh.spans.iter().flat_map(|s| s.words.iter()) {
+                            for sg in w.glyphs.iter().filter(|sg| sg.start == g.start) {
+                                eprintln!(
+                                    "DEBUG shapeglyph x_adv={} metrics={:?} mono_em={:?}",
+                                    sg.x_advance, sg.metrics_opt, sg.font_monospace_em_width
+                                );
+                            }
+                        }
                         eprintln!(
                             "DEBUG bad glyph {:?} {:?} x={} w={} font={:?} id={}",
                             g.start..g.end,
