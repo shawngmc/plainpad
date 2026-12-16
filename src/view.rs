@@ -354,6 +354,9 @@ impl View {
     fn reach(&self) -> Option<usize> {
         let (Wrap::None, (Some(w), _)) = (self.buf.wrap(), self.buf.size()) else { return None };
         let px = self.buf.scroll().horizontal + w * 1.25;
+        if px.is_nan() || px >= 1e9 {
+            panic!("DEBUG reach: scroll={:?} w={w} metrics={:?}", self.buf.scroll(), self.buf.metrics());
+        }
         Some((px / (0.5 * self.buf.metrics().font_size)).ceil() as usize + 16)
     }
 
@@ -1716,7 +1719,9 @@ mod tests {
                     90..95 => v.backspace(),
                     _ => v.drag(&mut fs, mx + h + 300.0, my),
                 }
+                eprintln!("DEBUG step {step} op {op} h={} cur={:?}", v.h_scroll(), v.cursor);
                 v.prepare(&mut fs);
+                eprintln!("DEBUG  after prepare h={}", v.h_scroll());
             }
             assert_mirrors(&cut);
             let (a, b) = (visible(&cut), visible(&whole));
