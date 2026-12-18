@@ -351,6 +351,26 @@ impl App {
         Some((Rect::new(track.x + 2.0 * self.win.scale, y, track.w - 4.0 * self.win.scale, th), track.h - th, total))
     }
 
+    /// The horizontal scrollbar, with word wrap off and lines wider than the
+    /// view: (thumb rect, track travel, scroll range in pixels).
+    pub(crate) fn hscrollbar(&self) -> Option<(Rect, f32, f32)> {
+        let track = self.win.layout.hbar;
+        let view = &self.win.tabs[self.win.active].view;
+        if track.h <= 0.0 {
+            return None;
+        }
+        let h = view.h_scroll();
+        let max = view.h_max().max(h);
+        if max <= 0.0 {
+            return None;
+        }
+        let vis = (track.w - 2.0 * (6.0 * self.win.scale).round()).max(1.0);
+        let tw = (track.w * vis / (vis + max)).max(24.0 * self.win.scale).min(track.w);
+        let x = track.x + (track.w - tw) * (h / max).clamp(0.0, 1.0);
+        let pad = 2.0 * self.win.scale;
+        Some((Rect::new(x, track.y + pad, tw, track.h - 2.0 * pad), track.w - tw, max))
+    }
+
     pub(crate) fn update_cursor_icon(&mut self) {
         let p = self.win.mouse;
         let icon = if self.win.drag == Drag::Tab {
@@ -406,6 +426,13 @@ impl App {
                 if let Some((_, range, total)) = self.scrollbar() {
                     let frac = ((p.1 - grab - self.win.layout.vbar.y) / range.max(1.0)).clamp(0.0, 1.0);
                     self.win.tabs[self.win.active].view.scroll_to_line((frac * (total - 1) as f32).round() as usize);
+                    self.win.needs_redraw = true;
+                }
+            }
+            Drag::HThumb(grab) => {
+                if let Some((_, range, max)) = self.hscrollbar() {
+                    let frac = ((p.0 - grab - self.win.layout.hbar.x) / range.max(1.0)).clamp(0.0, 1.0);
+                    self.win.tabs[self.win.active].view.set_h_scroll(frac * max);
                     self.win.needs_redraw = true;
                 }
             }
@@ -572,6 +599,18 @@ impl App {
             }
             return;
         }
+        if self.win.layout.hbar.contains(p) {
+            if let Some((thumb, _, _)) = self.hscrollbar() {
+                if p.0 >= thumb.x && p.0 < thumb.x + thumb.w {
+                    self.win.drag = Drag::HThumb(p.0 - thumb.x);
+                } else {
+                    let page = self.win.layout.text.w * 0.9;
+                    self.win.tabs[self.win.active].view.scroll_h(if p.0 < thumb.x { -page } else { page });
+                }
+                self.win.needs_redraw = true;
+            }
+            return;
+        }
         if self.win.layout.text.contains(p) {
             self.win.find.focus = false;
             if self.primary()
@@ -613,7 +652,7 @@ impl App {
             }
             return;
         }
-        if self.mods.shift_key() && dx == 0.0 {
+        if (self.mods.shift_key() || self.win.layout.hbar.contains(self.win.mouse)) && dx == 0.0 {
             (dx, dy) = (dy, 0.0);
         }
         if dy != 0.0 {

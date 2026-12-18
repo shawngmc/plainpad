@@ -80,7 +80,10 @@ editor, but it should use far less memory than modern Windows Notepad (80+ MB).
 
 **View**
 - Font family and size picker with search and a live preview. There is no rich formatting.
-- Word wrap toggle. With wrap off, scroll horizontally with Shift+wheel.
+- Word wrap toggle. With wrap off, a horizontal scrollbar appears below the text (drag its thumb, click its
+  track to move a page, or turn the wheel over it), and Shift+wheel scrolls across too. Its range is the widest
+  line within a couple of screens of the view, as the whole file isn't measured; lines not yet laid out are
+  estimated from their length, so the thumb can shift a little as they come into view.
 - Zoom
 - A status bar you can hide, showing line and column, selection size, zoom, line ending and encoding
 - Light or dark theme, following the system
@@ -420,7 +423,7 @@ Recently fixed:
       dragging.
 - [ ] Use the native macOS menu bar at the top of the screen instead of the in-window menu bar
 - [ ] Add a print dialog on macOS and Linux (page setup, choice of printer, copies)
-- [ ] Add a horizontal scrollbar when word wrap is off
+- [x] Add a horizontal scrollbar when word wrap is off
 - [ ] Highlight all matches while the find bar is open
 - [ ] Support find/replace across line breaks, and regular expressions
 - [ ] Go to line (Ctrl+G, as in Notepad; this conflicts with the current Find Next binding)

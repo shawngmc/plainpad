@@ -96,6 +96,8 @@ struct Layout {
     tabs: Rect,
     text: Rect,
     vbar: Rect,
+    /// The horizontal scrollbar, below the text; zero height with word wrap on.
+    hbar: Rect,
     find: Rect,
     status: Rect,
 }
@@ -105,6 +107,8 @@ enum Drag {
     None,
     Text,
     Thumb(f32),
+    /// The horizontal scrollbar's thumb, grabbed this far from its left edge.
+    HThumb(f32),
     Tab,
 }
 

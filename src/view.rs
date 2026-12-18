@@ -672,10 +672,77 @@ impl View {
         self.buf.set_scroll(s);
     }
 
+    /// Scrolls across by `dx`, not past the end of the widest row near the view
+    /// (see [`View::h_extent`]); if the view is already further right than
+    /// that (it followed the cursor), it can still move back.
     pub fn scroll_h(&mut self, dx: f32) {
+        let h = self.buf.scroll().horizontal;
+        let max = self.h_max().max(h);
+        self.set_h_scroll((h + dx).min(max));
+    }
+
+    /// Sets the horizontal scroll, in pixels from the left (no-op with wrap on).
+    pub fn set_h_scroll(&mut self, px: f32) {
+        if self.buf.wrap() != Wrap::None {
+            return;
+        }
         let mut s = self.buf.scroll();
-        s.horizontal = (s.horizontal + dx).max(0.0);
+        s.horizontal = px.max(0.0);
         self.buf.set_scroll(s);
+    }
+
+    /// How far right the view can scroll: the widest row less the view's width.
+    pub fn h_max(&self) -> f32 {
+        let w = self.buf.size().0.unwrap_or(0.0);
+        (self.h_extent() - w).max(0.0)
+    }
+
+    /// The width to scroll across with wrap off (0 with wrap on): that of the
+    /// widest row within a few screens of the view, plus a little room for the
+    /// cursor at its end. A row is at most one 2 KB segment, so this is bounded.
+    /// Rows laid out whole give their exact width; others (not yet laid out,
+    /// or cut short, see [`View::row`]) are estimated from their number of
+    /// characters, at the average width of the part of the row laid out, or
+    /// else of the characters on screen; so the range can change slightly as
+    /// rows are laid out.
+    pub fn h_extent(&self) -> f32 {
+        if self.buf.wrap() != Wrap::None || self.buf.lines.is_empty() {
+            return 0.0;
+        }
+        let em = self.buf.metrics().font_size;
+        let (mut w, mut glyphs) = (0.0f32, 0usize);
+        for run in self.buf.layout_runs() {
+            w += run.line_w;
+            glyphs += run.glyphs.len();
+        }
+        let avg = if glyphs >= 20 { w / glyphs as f32 } else { 0.6 * em };
+        let top = self.buf.scroll().line;
+        let n = self.buf.lines.len();
+        let around = self.vis_rows * 2;
+        let rows = top.saturating_sub(around)..(top + self.vis_rows + around).min(n);
+        let mut widest = 0.0f32;
+        for k in rows {
+            let line = &self.buf.lines[k];
+            let laid = line.layout_opt().and_then(|l| l.first()).map(|l| (l.w, l.glyphs.len()));
+            let row_w = match laid {
+                Some((lw, _)) if !self.is_cut(k) => lw,
+                _ => {
+                    let (l, start) = self.segs[k];
+                    let (a, b) = (start + line.text().len(), self.seg_end(k));
+                    let rest = if b > a { self.doc.chars_between(Cursor::new(l, a), Cursor::new(l, b)) } else { 0 };
+                    // The rest of a row is likely more of the same: go by the
+                    // part laid out when there's enough of it.
+                    let (done, per) = match laid {
+                        Some((lw, n)) if n >= 20 => (lw, lw / n as f32),
+                        Some((lw, _)) => (lw, avg),
+                        None => (line.text().chars().count() as f32 * avg, avg),
+                    };
+                    done + rest as f32 * per
+                }
+            };
+            widest = widest.max(row_w);
+        }
+        widest + em
     }
 
     /// (total, first visible) in scroll units: document lines, or segments when
@@ -1735,6 +1802,77 @@ mod tests {
         let held = |v: &View| v.buf.lines.iter().map(|l| l.text().len()).sum::<usize>();
         let (cut, whole) = (make(&mut fs, false), make(&mut fs, true));
         assert!(held(&cut) * 3 < held(&whole), "{} vs {} bytes", held(&cut), held(&whole));
+    }
+
+    #[test]
+    fn horizontal_scroll_range_matches_the_widest_row() {
+        let mut fs = crate::gfx::font_system();
+        // Lines of 10 to 310 words, a few multi-byte, and one long line split
+        // into segments.
+        let mut text = String::new();
+        for i in 0..300 {
+            let n = 10 + (i * 37) % 300;
+            text += &if i % 5 == 0 { "日本語 café ".repeat(n / 2) } else { "word, ".repeat(n) };
+            text.push('\n');
+        }
+        text += &"x".repeat(20_000);
+        let make = |fs: &mut FontSystem, whole: bool| {
+            let mut v = View::new(fs, "", false);
+            v.whole_rows = whole;
+            v.set_geometry(14.0, 18.0, 600.0, 18.0 * 20.0, false);
+            v.set_text(&text);
+            v.prepare(fs);
+            v
+        };
+        let (mut cut, mut whole) = (make(&mut fs, false), make(&mut fs, true));
+        for top in [0, 40, 150, 299, 305] {
+            for v in [&mut cut, &mut whole] {
+                v.scroll_to_line(top);
+                v.prepare(&mut fs);
+            }
+            // Whole rows are all laid out near the view, so this one is exact...
+            let exact = whole.h_extent();
+            let widest = whole.buf.layout_runs().map(|r| r.line_w).fold(0.0, f32::max);
+            assert!(exact >= widest, "top {top}: {exact} < {widest}");
+            // ...and cut rows are estimated close to it.
+            let est = cut.h_extent();
+            assert!((est - exact).abs() < exact * 0.1, "top {top}: estimated {est}, exact {exact}");
+            // Scrolling all the way right goes to the end of the widest row near
+            // the view (which may be off screen), so every visible row's end is
+            // reachable.
+            let started = std::time::Instant::now();
+            cut.scroll_h(1e9);
+            assert!(started.elapsed().as_millis() < 20, "{:?}", started.elapsed());
+            let h = cut.h_scroll();
+            assert_eq!(h, cut.h_max());
+            cut.prepare(&mut fs);
+            let w = cut.buf.size().0.unwrap();
+            let end = cut.buf.layout_runs().map(|r| r.line_w).fold(0.0, f32::max);
+            assert!(end <= h + w, "top {top}: row ends at {end}, past the view {h}..{}", h + w);
+            assert!(
+                (h + w - cut.h_extent()).abs() < 0.02 * (h + w),
+                "top {top}: the range moved: {} to {}",
+                h + w,
+                cut.h_extent()
+            );
+            cut.scroll_h(-1e9);
+            assert_eq!(cut.h_scroll(), 0.0);
+        }
+        // A view scrolled further right than the range (to follow the cursor)
+        // can still go back, but no further right.
+        cut.set_h_scroll(cut.h_max() + 500.0);
+        let h = cut.h_scroll();
+        cut.scroll_h(100.0);
+        assert_eq!(cut.h_scroll(), h);
+        cut.scroll_h(-100.0);
+        assert_eq!(cut.h_scroll(), h - 100.0);
+        // Nothing to scroll with word wrap on.
+        let mut v = View::new(&mut fs, "", true);
+        v.set_geometry(14.0, 18.0, 600.0, 18.0 * 20.0, true);
+        v.set_text(&text);
+        v.prepare(&mut fs);
+        v.set_h_scroll(300.0);
+        assert_eq!((v.h_extent(), v.h_scroll()), (0.0, 0.0));
     }
 
     #[test]

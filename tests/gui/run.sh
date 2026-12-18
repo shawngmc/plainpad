@@ -192,6 +192,34 @@ x11_long_line() {
     [ $((SECONDS - t0)) -lt 15 ]
 }
 
+# With word wrap off, the horizontal scrollbar's thumb drags the view across,
+# and a click on its track pages across: typing where the text is then clicked
+# lands that far along the line.
+x11_horizontal_scrollbar() {
+    python3 -c "print('\\n'.join(f'{i:03d} ' + 'abcdefghij' * 180 for i in range(40)))" > wide.txt
+    start_app wide.txt
+    wait_until 5 x_win "wide.txt"
+    x_focus "wide.txt"
+    xdotool key alt+z; sleep 0.3                     # word wrap off
+    local bar_y=610                                  # 640 high window, above the status bar
+    xdotool mousemove 15 $bar_y mousedown 1; sleep 0.1
+    xdotool mousemove 300 $bar_y; sleep 0.1
+    xdotool mousemove 500 $bar_y; sleep 0.1
+    xdotool mouseup 1; sleep 0.3
+    xdotool mousemove 400 120 click 1; xdotool type "#"
+    xdotool key ctrl+Home; sleep 0.3                 # back to the left
+    xdotool mousemove 980 $bar_y click 1; sleep 0.3  # one page right
+    xdotool mousemove 100 160 click 1; xdotool type "%"
+    xdotool key ctrl+s
+    wait_until 5 grep -q "%" wide.txt
+    python3 - <<'PY'
+cols = {c: [l.find(c) for l in open("wide.txt") if c in l] for c in "#%"}
+print("    columns:", cols)
+assert len(cols["#"]) == 1 and 500 < cols["#"][0] < 1500, cols    # about halfway across
+assert len(cols["%"]) == 1 and 60 < cols["%"][0] < 160, cols      # a page plus a little
+PY
+}
+
 # A 60 MB file opens, saves and is searched in the background: the window
 # appears at once, keeps responding, and the results are right.
 x11_big_file() {
@@ -344,7 +372,7 @@ export DISPLAY=:91
 unset WAYLAND_DISPLAY
 wait_until 5 xdpyinfo >/dev/null 2>&1 || sleep 1
 for t in x11_type_and_save x11_clipboard x11_tabs_close_prompt x11_drag_tab_out x11_crash_recovery \
-         x11_recovery_list_tab x11_reload_changed_file x11_long_line x11_big_file x11_big_crash_recovery; do
+         x11_recovery_list_tab x11_reload_changed_file x11_long_line x11_horizontal_scrollbar x11_big_file x11_big_crash_recovery; do
     run_test $t
 done
 kill $XVFB 2>/dev/null

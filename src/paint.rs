@@ -13,14 +13,18 @@ impl App {
         let status_h = if self.settings.status_bar { (lh + 6.0 * s).round() } else { 0.0 };
         let find_h = self.win.find.height(&self.gfx, s).round();
         let vbar_w = (12.0 * s).round();
-        let text_h = (h - menu_h - tabs_h - find_h - status_h).max(1.0);
+        // Kept whenever wrap is off, so the text doesn't jump as lines get longer.
+        let hbar_h = if self.settings.wrap { 0.0 } else { vbar_w };
+        let text_h = (h - menu_h - tabs_h - find_h - status_h - hbar_h).max(1.0);
         let top = menu_h + tabs_h;
+        let text_w = (w - vbar_w).max(1.0);
         self.win.layout = Layout {
             menu: Rect::new(0.0, 0.0, w, menu_h),
             tabs: Rect::new(0.0, menu_h, w, tabs_h),
-            text: Rect::new(0.0, top, (w - vbar_w).max(1.0), text_h),
+            text: Rect::new(0.0, top, text_w, text_h),
             vbar: Rect::new(w - vbar_w, top, vbar_w, text_h),
-            find: Rect::new(0.0, top + text_h, w, find_h),
+            hbar: Rect::new(0.0, top + text_h, text_w, hbar_h),
+            find: Rect::new(0.0, top + text_h + hbar_h, w, find_h),
             status: Rect::new(0.0, h - status_h, w, status_h),
         };
         let pad = (6.0 * s).round();
@@ -77,10 +81,18 @@ impl App {
             }
         }
 
-        // Scrollbar.
+        // Scrollbars.
         cv.fill(self.win.layout.vbar, th.bg);
         if let Some((thumb, _, _)) = self.scrollbar() {
             cv.fill(thumb, if matches!(self.win.drag, Drag::Thumb(_)) { th.dim } else { th.border });
+        }
+        let hb = self.win.layout.hbar;
+        if hb.h > 0.0 {
+            // The bar and the corner between the two bars.
+            cv.fill(Rect::new(hb.x, hb.y, hb.w + self.win.layout.vbar.w, hb.h), th.bg);
+            if let Some((thumb, _, _)) = self.hscrollbar() {
+                cv.fill(thumb, if matches!(self.win.drag, Drag::HThumb(_)) { th.dim } else { th.border });
+            }
         }
     }
 
